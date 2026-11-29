@@ -236,8 +236,11 @@ Idempotent, safe to call at every app start; two at once for one user must not m
   from the tunnel, never from Composio's triggers.
 
 A service whose key the cloud doesn't have comes back `null`, and the app shows that feature as off.
-A provider that fails during setup makes the call answer 502; what was made is kept, and the next
-call finishes the rest.
+AgentMail failing during setup makes the call answer 502; what was made is kept, and the next
+call finishes the rest. AgentPhone failing never does: the session comes back with `agentphone: null`
+(the app works without phones), and the user's sub-account isn't looked for again for a while (1
+minute, doubling to 30; 2 minutes for everyone after a 429), as every app and bot computer asks
+again 10 seconds after a failed session.
 
 ### The proxies
 
