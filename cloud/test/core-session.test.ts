@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { open } from "../crypto.ts";
 import { closeDb, query } from "../db.ts";
-import { accountFor, honchoPrefix, ownsWorkspace } from "../session.ts";
+import { accountFor, forgetPhoneWaits, honchoPrefix, ownsWorkspace } from "../session.ts";
 import { call, dropUsers, fakeOrgo, fakeProvider, keyOf, newUserId, prepareDb, startCloud, type Got, type Listening } from "./core-fakes.ts";
 
 /** POST /v1/session: a pod, one pod key and a sub-account (and a SIP trunk only when trunks are on), made once per user however often it's called. */
@@ -20,6 +20,8 @@ let keysMade = 0;
 const subAccounts: { id: string; name: string }[] = [];
 const trunks: { sub: string; id: string; name: string; originationUris: { sip_uri: string }[] }[] = [];
 let failSubAccounts = false;
+/** When set, how AgentPhone answers every listing of sub-accounts (429: too many requests). */
+let listStatus = 0;
 
 const posts = (p: { got: Got[] }, path: RegExp) => p.got.filter((g) => g.method === "POST" && path.test(g.path));
 
@@ -45,6 +47,7 @@ before(async () => {
   });
   agentphone = await fakeProvider((g) => {
     if (g.path === "/v1/sub-accounts" && g.method === "GET") {
+      if (listStatus) return { status: listStatus };
       const offset = Number(g.query.get("offset") ?? 0);
       return { json: { data: subAccounts.slice(offset, offset + Number(g.query.get("limit") ?? 100)) } };
     }
@@ -184,13 +187,21 @@ test("a pod or sub-account left by a setup cut short is found again, not made tw
   assert.equal(posts(agentphone, /^\/v1\/sub-accounts$/).filter((g) => g.json.name === `bops-${carol}`).length, 0);
 });
 
-test("a provider that fails answers 502, keeps what was made, and the next session finishes", async () => {
+test("a phone that can't be set up leaves out the phone, not the session; AgentPhone waits, and a later session makes it", async () => {
   const dave = user("dave");
   failSubAccounts = true;
   try {
     const r = await session(dave);
-    assert.equal(r.status, 502);
-    assert.match(r.json.error, /phone/);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.agentphone, null);
+    assert.ok(r.json.agentmail.apiKey, "mail is set up all the same");
+    assert.deepEqual(r.json.openai, { executorKey: "sk-test-executor" }, "tasks on bot computers still get their key");
+    // Asked again right away, as the app does 10 seconds after a failure: AgentPhone isn't asked at all.
+    const seen = agentphone.got.length;
+    const again = await session(dave);
+    assert.equal(again.status, 200, again.text);
+    assert.equal(again.json.agentphone, null);
+    assert.equal(agentphone.got.length, seen, "nothing asked of AgentPhone while the wait lasts");
   } finally {
     failSubAccounts = false;
   }
@@ -198,10 +209,34 @@ test("a provider that fails answers 502, keeps what was made, and the next sessi
   assert.ok(kept.agentmail_pod_id && kept.agentmail_key_sealed);
   assert.equal(kept.agentphone_sub_account, null);
   const keys = keysMade;
+  forgetPhoneWaits();
   const r = await session(dave);
   assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.agentphone.subAccountId, subAccounts.find((s) => s.name === `bops-${dave}`)!.id);
   assert.equal(keysMade, keys, "the pod key made before is handed back, not a new one");
   assert.equal(r.json.agentmail.apiKey, open(kept.agentmail_key_sealed));
+});
+
+test("after a 429 from AgentPhone, no one's sub-account is looked for until the pause is over", async () => {
+  const hana = user("hana");
+  const ivan = user("ivan");
+  listStatus = 429;
+  try {
+    const r = await session(hana);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.agentphone, null);
+    const seen = agentphone.got.length;
+    const other = await session(ivan);
+    assert.equal(other.status, 200, other.text);
+    assert.equal(other.json.agentphone, null);
+    assert.equal(agentphone.got.length, seen, "another user's session doesn't ask AgentPhone either");
+  } finally {
+    listStatus = 0;
+    forgetPhoneWaits();
+  }
+  const r = await session(ivan);
+  assert.equal(r.status, 200, r.text);
+  assert.ok(r.json.agentphone.subAccountId);
 });
 
 test("a pod key that can't be opened any more (BOPS_CLOUD_SECRET changed) is replaced, not handed out broken", async () => {

@@ -232,6 +232,47 @@ async function findOrMakeSubAccount(userId: string): Promise<string> {
   return id;
 }
 
+/**
+ * When each user's sub-account may be looked for again after a try that didn't work: 1 minute,
+ * doubling to 30. After a 429 from AgentPhone, no one's is looked for for 2 minutes. Every app and bot
+ * computer asks for its session again 10 seconds after one fails (lib/server/cloud.ts RETRY_MS), and
+ * each try lists the sub-accounts a page of 100 at a time: without the wait, one AgentPhone can't make
+ * (it allows 500) or is too busy to list is asked for without end. Kept in memory: a restart tries again.
+ */
+const phoneWaits = new Map<string, { next: number; wait: number }>();
+let phonePausedUntil = 0;
+const PHONE_WAIT_FIRST = 60_000;
+const PHONE_WAIT_MAX = 30 * 60_000;
+const PHONE_PAUSE_429 = 2 * 60_000;
+
+/** For tests: every user's sub-account may be looked for again now. */
+export const forgetPhoneWaits = () => {
+  phoneWaits.clear();
+  phonePausedUntil = 0;
+};
+
+/**
+ * The user's sub-account, found or made, or null while it can't be. A phone that isn't set up never
+ * holds up the session: the user's bots work without a number, and a later session makes it.
+ */
+async function subAccountFor(userId: string): Promise<string | null> {
+  const now = Date.now();
+  const last = phoneWaits.get(userId);
+  if (now < phonePausedUntil || (last && now < last.next)) return null;
+  try {
+    const id = await findOrMakeSubAccount(userId);
+    phoneWaits.delete(userId);
+    return id;
+  } catch (e) {
+    const wait = last ? Math.min(last.wait * 2, PHONE_WAIT_MAX) : PHONE_WAIT_FIRST;
+    if (phoneWaits.size > 10_000) for (const [k, v] of phoneWaits) if (v.next <= now) phoneWaits.delete(k);
+    phoneWaits.set(userId, { next: Date.now() + wait, wait });
+    if (e instanceof ProviderError && e.status === 429) phonePausedUntil = Date.now() + PHONE_PAUSE_429;
+    console.warn(`[session] AgentPhone setup for ${userId} (next try in ${wait / 60_000} min): ${(e as Error).message}`);
+    return null;
+  }
+}
+
 type Trunk = { id: string; name?: string; originationUris?: { sip_uri?: string }[] | null };
 
 /** Sub-accounts (and the SIP address) whose trunk this process has already seen in place. */
@@ -277,7 +318,8 @@ function executorKey() {
 }
 
 /**
- * Make whatever the user doesn't have yet. A provider that fails leaves the rest saved, and the call answers 502 so the Mac tries again.
+ * Make whatever the user doesn't have yet. AgentMail that fails leaves the rest saved, and the call answers 502 so the Mac tries again.
+ * AgentPhone that fails leaves only the phone out (agentphone: null) until a later session makes it (subAccountFor).
  * A computer's runner (auth.ts CloudUser.computer) never gets the pod key, which reaches every inbox of
  * the user's and lives on past the computer: its mail goes through /proxy/agentmail, its bots' inboxes only.
  */
@@ -310,13 +352,9 @@ async function setUp(user: CloudUser): Promise<CloudSession> {
       }
     }
     if (config.agentphoneKey()) {
-      try {
-        row.agentphone_sub_account ??= await findOrMakeSubAccount(user.id);
-        await ensureSipTrunk(user.id, row.agentphone_sub_account);
-      } catch (e) {
-        failed.push("phone");
-        console.warn(`[session] AgentPhone setup for ${user.id}: ${(e as Error).message}`);
-      }
+      // Never a 502: without a sub-account the session says agentphone: null, and the app works without phones.
+      row.agentphone_sub_account ??= await subAccountFor(user.id);
+      if (row.agentphone_sub_account) await ensureSipTrunk(user.id, row.agentphone_sub_account);
     }
     await c.query(
       `UPDATE bops.cloud_accounts
