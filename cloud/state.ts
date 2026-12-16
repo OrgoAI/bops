@@ -328,6 +328,41 @@ async function removeMessages(c: pg.PoolClient, userId: string, ids: string[]) {
   );
 }
 
+/** Which of a chat's messages a delete takes: the ones named, or every one. */
+export type DeleteWhich = { all: true } | { ids: readonly string[] };
+/**
+ * Delete a chat's messages on the user's locked row, for a co-owner (members.ts cloudAct, change-routes.ts DELETE
+ * /api/chats/:chat/messages), as the owner's Mac deletes them (lib/server/remove.ts removeMessages): only that chat's, and
+ * one the owner kept "between us" (Message.secret) leaves the bots' answers to it kept the same. Nothing keeps a copy: the
+ * owner's Recently deleted is their own Mac's. When each that went was said (Message.at), for the chat's summary.
+ */
+export async function deleteChatMessages(c: pg.PoolClient, userId: string, chatId: string, which: DeleteWhich): Promise<number[]> {
+  const r = await c.query<{ id: string; at: string; role: string | null; secret: boolean }>(
+    `SELECT id, at, json->>'role' AS role, (json->'secret') = 'true'::jsonb AS secret FROM bops.chat_messages
+     WHERE user_id = $1 AND chat_id = $2 AND json IS NOT NULL ORDER BY at, seq`,
+    [userId, chatId],
+  );
+  const named = "all" in which ? null : new Set(which.ids);
+  const going = r.rows.filter((m) => !named || named.has(m.id));
+  if (named) {
+    // (remove.ts keepAnswersSecret: the bot's lines after one kept between us, until the user's next message.)
+    const beside: string[] = [];
+    let after = false;
+    for (const m of r.rows) {
+      if (m.role === "user") after = m.secret === true && named.has(m.id);
+      else if (after && m.role === "bot" && m.secret !== true && !named.has(m.id)) beside.push(m.id);
+    }
+    if (beside.length)
+      await c.query(`UPDATE bops.chat_messages SET json = json || '{"secret": true}'::jsonb, seq = nextval('bops.chat_seq'), updated_at = now() WHERE user_id = $1 AND id = ANY($2::text[]) AND json IS NOT NULL`, [userId, beside]);
+  }
+  await removeMessages(
+    c,
+    userId,
+    going.map((m) => m.id),
+  );
+  return going.map((m) => Number(m.at));
+}
+
 /**
  * Lock the user's row (making the empty one if there's none), so their writes go one at a time and seqs
  * land in order. A user deleted lately (bops.deleted_users, delete-user.ts) is refused (accountDeleted),

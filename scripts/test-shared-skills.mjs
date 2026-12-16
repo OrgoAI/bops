@@ -209,7 +209,7 @@ const route = async (body, method = "POST", { window = true } = {}) => {
   return { status: res.status, body: json };
 };
 /** An Admin's shared workspace open (lib/server/shared.ts sharedSkillsOpen), or a Member's. */
-const open = (role = "admin", can = []) => void (globalThis.__ss = { projectId: P, name: "Acme", role, can, botIds: ["max", "ivy"] });
+const open = (role = "admin", can = [], coOwner = false) => void (globalThis.__ss = { projectId: P, name: "Acme", role, can, botIds: ["max", "ivy"], coOwner });
 const close = () => void (globalThis.__ss = undefined);
 const calls = () => orgo.calls.map((c) => `${c.method} ${c.path}${c.query}`);
 
@@ -333,6 +333,33 @@ await check("Roll back, Delete and a skill's own bots go to orgo-web; one that f
     assert.equal(orgo.calls.at(-1).method, "DELETE");
     assert.ok(!orgo.skills.some((x) => x.slug === "invoices"));
     assert.ok(W.findRef("ws_main", "skill", mine.slug), "the viewer's own skill is still there");
+  } finally {
+    close();
+  }
+});
+
+await check("a co-owner gives a skill that follows its label its own bots, all at once; a plain Admin is refused before Orgo is asked, and the labels stay the owner's", async () => {
+  reset();
+  const ask = (botIds) => route({ action: "bots", kind: "skill", slug: "triage", botIds });
+  open();
+  try {
+    const r = await ask(["max"]);
+    assert.equal(r.status, 403);
+    assert.match(r.body.error, /an Admin with an Orgo account/);
+    assert.deepEqual(calls(), []);
+  } finally {
+    close();
+  }
+  open("admin", [], true);
+  try {
+    assert.equal((await ask([])).status, 400);
+    assert.equal((await ask(["max", "stranger"])).status, 404, "a bot that isn't here");
+    assert.ok(!orgo.calls.some((c) => c.method === "PATCH"));
+    const r = await ask(["ivy", "ivy"]);
+    assert.equal(r.status, 200);
+    assert.deepEqual(orgo.calls.at(-1).body.bot_ids, ["ivy"]);
+    assert.deepEqual(r.body.ref.botIds, ["ivy"]);
+    for (const action of ["bot-label", "bot-labels", "label-rename", "proposal"]) assert.equal((await route({ action, kind: "skill", slug: "triage", label: "Email", botId: "max", on: true })).body.error, SS.SHARED_OWNER_ONLY, action);
   } finally {
     close();
   }

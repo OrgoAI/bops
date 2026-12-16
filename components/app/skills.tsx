@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { appsOwnShown } from "@/lib/apps-access";
 import { builtinLabels, builtinSkills, type BuiltinSkill } from "@/lib/builtin-skills";
+import { coOwnerHere } from "@/lib/shared";
 import { botHasLabel, botHasSkill, cleanLabel, isUnsorted, LABEL_ABOUT_MAX, labelInfoOf, sameLabel, SKILL_LABEL_MAX, UNSORTED, type SkillGroup, type SkillLabelInfo } from "@/lib/skill-labels";
 import { workspaceOf, type AppState, type Bot, type SkillKind, type SkillRef } from "@/lib/types";
 import { Fold } from "./fold";
@@ -34,6 +35,51 @@ import { CloseButton, currentWorkspace, post, teamOf } from "./ui";
 
 type Problem = { path: string; reason: string; line?: number };
 type FileInfo = { path: string; size: number; sha256: string; executable: boolean; script: boolean; approved: boolean; binary?: boolean };
+/**
+ * A skill that follows its label given its own bots instead, by a co-owner of a shared workspace (lib/server/shared-skills.ts
+ * "bots"): which bots have the label isn't known here, so it starts with none picked and says what saving does.
+ */
+function OwnBots({ team, busy, onSave }: { team: Bot[]; busy: boolean; onSave: (botIds: string[]) => Promise<boolean> }) {
+  const [picked, setPicked] = useState<string[] | null>(null);
+  if (!picked)
+    return (
+      <button type="button" disabled={busy} onClick={() => setPicked([])} className="mb-3 ml-4 self-start rounded-full px-2.5 py-1 text-[12px] font-medium leading-4 text-ink shadow-[0_0_0_1px_#E6E6E3] hover:bg-[#FCFCFB] disabled:opacity-50">
+        Pick its bots instead
+      </button>
+    );
+  return (
+    <div className="flex flex-col gap-2 px-4 pb-3">
+      <span className="text-[12px] leading-4 text-[#6B6B6B]">Only the bots you pick will have it, whatever their labels.</span>
+      <div className="flex flex-wrap gap-1.5">
+        {team.map((b) => {
+          const on = picked.includes(b.id);
+          return (
+            <button
+              key={b.id}
+              type="button"
+              aria-pressed={on}
+              disabled={busy}
+              onClick={() => setPicked(on ? picked.filter((id) => id !== b.id) : [...picked, b.id])}
+              className={`flex h-[26px] items-center gap-1.5 rounded-full pl-1 pr-2.5 text-[12px] font-medium leading-4 disabled:opacity-50 ${on ? "bg-[#FBFFE0] text-ink shadow-[0_0_0_1.5px_#0A0A0A]" : "text-[#6B6B6B] shadow-[0_0_0_1px_#E6E6E3] hover:bg-[#FCFCFB]"}`}
+            >
+              <Mascot botId={b.id} color={b.color} size={18} antenna={false} />
+              {b.name}
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex gap-2">
+        <button type="button" disabled={busy || !picked.length} onClick={() => void onSave(picked).then((ok) => ok && setPicked(null))} className="rounded-full bg-ink px-3 py-1 text-[12px] font-medium leading-4 text-white disabled:opacity-40">
+          Save
+        </button>
+        <button type="button" disabled={busy} onClick={() => setPicked(null)} className="rounded-full px-2.5 py-1 text-[12px] leading-4 text-[#6B6B6B] hover:text-ink">
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 type Detail = { ref: SkillRef; body: string; frontmatter: Record<string, unknown>; files: FileInfo[]; dir: string | null; missing: boolean; changed: boolean; shared?: true };
 /** What an import or an Update from folder did, said over the page. `published`: in a shared workspace, it's in use at once. */
 type ImportResult = { name?: string; skipped: Problem[]; warnings: Problem[]; error?: string; updated?: boolean; published?: boolean };
@@ -785,6 +831,7 @@ function SkillView({
       {team.length > 0 && shared && !r.botIds.length && (
         <Group title="Bots">
           <span className="px-4 pb-3 pt-1 text-[12.5px] leading-[18px] text-[#6B6B6B]">Every bot with the label {cleanLabel(r.label)} has it. The owner picks which bots have a label.</span>
+          {coOwnerHere(state) && <OwnBots team={team} busy={!!busy} onSave={(botIds) => act("bots", { action: "bots", botIds })} />}
         </Group>
       )}
       {team.length > 0 && (!shared || r.botIds.length > 0) && (

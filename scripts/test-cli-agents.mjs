@@ -1062,6 +1062,12 @@ await test("a member's thread on a brain is briefed by who they are now (member-
     const admin = await brief({ userId: "user_ivy", email: "ivy@example.com", name: "Ivy" }, "Fix the header");
     assert.match(admin, /Ivy, an Admin of this workspace, asked for this task\. [^\n]*their yes is enough for anything [^\n]* could say yes to, so never wait for [^\n]*'s yes or ask [^\n]* to approve what they asked\./);
     assert.doesNotMatch(admin, /someone [^\n]* gave this bot to, asked for this task|Anything that sends, changes, deletes or pays waits for/);
+    // The same person made the same as owner: the owner's yes, paying included; made a plain Admin again, as before.
+    people[0].coOwner = true;
+    MA.resetAdmins({ key: async () => "owner-key", list: async () => ({ status: 200, json: { members: people } }) });
+    const co = await brief({ userId: "user_ivy", email: "ivy@example.com", name: "Ivy" }, "Fix the menu");
+    assert.match(co, /Ivy, an Admin of this workspace, who may do what [^\n]* may here, asked for this task\. [^\n]*yes for everything here, paying included[^\n]*Still [^\n]*'s alone: deleting the workspace and handing it to someone else\./);
+    assert.doesNotMatch(co, /an Admin of this workspace, asked|Anything that sends, changes, deletes or pays waits for/);
     const member = await brief({ userId: "user_dee", email: "dee@example.com", name: "Dee" }, "Fix the footer");
     assert.match(member, /Dee, someone [^\n]* gave this bot to, asked for this task\. [^\n]*Anything that sends, changes, deletes or pays waits for [^\n]*'s yes/);
   } finally {

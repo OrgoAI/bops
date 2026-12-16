@@ -181,6 +181,7 @@ const g = globalThis as unknown as {
   bopsPasswordsSetting?: Map<string, Promise<boolean | undefined>>;
   /** Until when a link Orgo turned a password down for isn't asked again, by the same key (passwordNow). */
   bopsPasswordRefused?: Map<string, number>;
+  bopsPasswordsOffHere?: Map<string, number>;
   /** The Preview deploys this Bops queued and watches until they go live, by "<computer>/<project>" (watchPreview). */
   bopsPreviewWatches?: Map<string, { deploy: string; stop: () => void }>;
   /** Tests: how often a watched Preview deploy is read, and for how long (watchPreview). */
@@ -1877,6 +1878,10 @@ const passwordRefused = (g.bopsPasswordRefused ??= new Map<string, number>());
  */
 const PASSWORD_AGAIN_MS = 5 * 60_000;
 const PASSWORD_LATER_MS = 60 * 60_000;
+/** Links whose password this runner just turned off for a co-owner (setPreviewPassword), until when: their record says so once Bops Cloud's write is back here. */
+const offHere = (g.bopsPasswordsOffHere ??= new Map<string, number>());
+const OFF_HERE_MS = 5 * 60_000;
+const turnedOffHere = (key: string) => (offHere.get(key) ?? 0) > Date.now();
 /** Orgo can't put a password on a link yet: before its migration (503 PASSWORD_UNAVAILABLE), or the user's key can't (403). */
 const passwordUnavailable = (e: unknown) => e instanceof OrgoError && ((e.status === 503 && e.code === "PASSWORD_UNAVAILABLE") || e.status === 403);
 
@@ -1969,7 +1974,7 @@ async function passwordAsked(wsId: string, name: string, site: string, computerI
   if (was) return { on: await was };
   if (typeof url.protected !== "boolean") return { on: undefined };
   const s = siteNow(wsId, name, site, computerId);
-  if (!s || s.passwordOff || url.disabled || !ours()) return { on: url.protected };
+  if (!s || s.passwordOff || turnedOffHere(key) || url.disabled || !ours()) return { on: url.protected };
   if (mode !== "rotate" && url.protected) {
     // (One set before Bops kept when: taken as set for what's live now.)
     if (!s.passwordSet) keepSite(wsId, name, site, (x) => ({ ...x, passwordSet: { at: Date.now(), live } }));
@@ -1995,7 +2000,7 @@ async function passwordAsked(wsId: string, name: string, site: string, computerI
     async () => {
       // (Read again: the owner may have turned it off meanwhile, or the set waited for was for this deploy.)
       const now = siteNow(wsId, name, site, computerId);
-      if (!now || now.passwordOff) return url.protected;
+      if (!now || now.passwordOff || turnedOffHere(key)) return url.protected;
       if (mode === "rotate" && live && now.passwordSet?.live === live) return true;
       const password = newPassword();
       const r = await setPasswordSure(computerId, url.id, password).catch((e: unknown) => e as Error);
@@ -2207,14 +2212,28 @@ const PASSWORD_WORDS = {
  */
 export async function changePreviewPassword(wsId: string, name: string, action: unknown, site?: unknown): Promise<PreviewPassword> {
   const ours = sameState();
+  const { h, url, on } = await setPreviewPassword(wsId, name, action, site, ours);
+  return passwordAnswer(h.computerId, url, on, passwordAtOf(wsId, name, h.site), ours);
+}
+
+/** What a Preview's password change says once it's done (an act or job of a co-owner's): never the password. */
+export const passwordSaid = (which: string, to: "new" | "on" | "off") =>
+  to === "off" ? `The preview of ${which} has no password now, so anyone with its link can open it.` : to === "on" ? `The preview of ${which} asks for a password again. It's in Your Apps.` : `The preview of ${which} has a new password. It's in Your Apps.`;
+
+/**
+ * changePreviewPassword's change alone: the site, its link, and whether it asks for one now. On a computer's runner
+ * whether it's off isn't written on the app's record (a computer never keeps that: cloud/computer-scope.ts): Bops Cloud
+ * keeps it as the job's end lands (cloud/turns.ts withPasswordOff), and until it's back here nothing sets one again (offHere).
+ */
+export async function setPreviewPassword(wsId: string, name: string, action: unknown, site: unknown, ours: () => boolean): Promise<{ h: SiteHosting; url: OrgoPublicUrl; on: boolean | undefined }> {
   if (action !== "new" && action !== "on" && action !== "off") throw new HostedAppError("What should happen to its password?", 400);
   notRemoving(wsId, name);
   const got = await previewLinkOf(wsId, name, ours, site);
   if (!got) throw new HostedAppError(PASSWORD_WORDS.none, 409);
   const { h, url, live } = got;
   if (typeof url.protected !== "boolean") throw new HostedAppError(PASSWORD_WORDS.cant, 409);
-  if (action === "new" && h.passwordOff) throw new HostedAppError(PASSWORD_WORDS.off, 409);
   const key = `${h.computerId}/${url.id}`;
+  if (action === "new" && (h.passwordOff || turnedOffHere(key))) throw new HostedAppError(PASSWORD_WORDS.off, 409);
   const on = await onePassword(
     key,
     async () => {
@@ -2233,6 +2252,14 @@ export async function changePreviewPassword(wsId: string, name: string, action: 
       passwordRefused.delete(key);
       // Shared as every set is (the new one, or none once it's off), so the people at Write have it at once.
       void sharePreviewPassword({ ws: wsId, app: name, site: h.site, url: url.url, password });
+      if (onRunner()) {
+        if (action === "off") offHere.set(key, Date.now() + OFF_HERE_MS);
+        else {
+          offHere.delete(key);
+          keepSite(wsId, name, h.site, (x) => ({ ...x, passwordSet: { at: Date.now(), live } }));
+        }
+        return action !== "off";
+      }
       keepSite(wsId, name, h.site, ({ passwordOff: _off, passwordSet: _set, ...x }) => {
         void _off;
         void _set;
@@ -2242,7 +2269,7 @@ export async function changePreviewPassword(wsId: string, name: string, action: 
     },
     url.protected,
   );
-  return passwordAnswer(h.computerId, url, on, passwordAtOf(wsId, name, h.site), ours);
+  return { h, url, on };
 }
 
 /** Why Publish is refused for a site with no domain that never served (Published lives on its domains only). */
@@ -2504,7 +2531,9 @@ const went = (line: string, more?: string) => (more ? `${line} ${jobSaid(more)}`
  * GitHub with a bot of the workspace on this computer given the GitHub key), Go back (on the Preview, or an Admin's on
  * Published), a Preview's settings, a domain of the workspace's own (Orgo checks it's one this computer may use), and
  * the removes: the app (removeHere), one of its sites (removeSiteHere), or a left over (by the name members see, never an
- * id). A GitHub job is githubJob's. Only an app whose home is this computer (onThisComputer). A kind this Bops doesn't
+ * id); and what only the owner and a co-owner do: a Preview's password made new, on or off (never said in words), the
+ * app put back as it was at a changeset (restoreApp, the new changeset in their name), and what Published serves built
+ * again with its variables (reapplyApp). A GitHub job is githubJob's. Only an app whose home is this computer (onThisComputer). A kind this Bops doesn't
  * know does nothing, said. How it went in words, for Your Apps and the bot's chat, with what a remove took off the web
  * (`removed`) for Bops Cloud to drop from the state, and the domain a domain job pointed (`domain`), by name; never throws.
  */
@@ -2564,6 +2593,15 @@ export async function appJob(botId: string, job: AppJob, by: string): Promise<{ 
         await removeLeftOver(wsId, name, id);
         return { ok: true, said: `Removed the left over ${job.leftOver}.` };
       }
+      case "password": {
+        await setPreviewPassword(wsId, name, job.to, site, sameState());
+        return { ok: true, said: passwordSaid(which, job.to) };
+      }
+      case "restore":
+        return { ok: true, said: jobSaid((await restoreApp(wsId, name, job.to, personAuthor(by))).said) };
+      case "reapply":
+        await reapplyApp(wsId, name, site ? { site } : {});
+        return { ok: true, said: `Building what ${which} has published again, with its variables as they are now.` };
     }
   } catch (e) {
     // Orgo doesn't take this computer's own sign in for it yet (an orgo-web before E8).
@@ -6099,8 +6137,8 @@ export async function restoreConfirm(wsId: string, name: string, to: unknown): P
 }
 
 /**
- * POST /api/hosted-apps/[name] { action: "restore", to }, the owner's alone (the route refuses a shared workspace):
- * the whole app (every site shares its repo and working folder) put back as it was at changeset `to`, as a NEW
+ * POST /api/hosted-apps/[name] { action: "restore", to }, the owner's (the route refuses a shared workspace) and a
+ * co-owner's (a "restore" act: appJob here, or the owner's Mac in lib/server/member-acts.ts, with `author` them): the whole app (every site shares its repo and working folder) put back as it was at changeset `to`, as a NEW
  * changeset on top of main ("Restore <app> to <short id>", by Bops: authorOf), so its history stays one line and
  * nothing is lost. Ingot makes it itself from the two changesets' files (ingot.ts changesTo: what `to` has that
  * main's newest hasn't, or has with other bytes or another executable bit, and what main's has that `to` hasn't,
@@ -6114,7 +6152,7 @@ export async function restoreConfirm(wsId: string, name: string, to: unknown): P
  * again (bops-local start installs first). Each card of the app's whose change it put back (Message.appChange with
  * `from` = `to`) says Restored. Answers the app, the new changeset, and what was done in words.
  */
-export async function restoreApp(wsId: string, name: string, to: unknown): Promise<{ app: HostedApp; restored?: string; said: string }> {
+export async function restoreApp(wsId: string, name: string, to: unknown, author = authorOf(undefined)): Promise<{ app: HostedApp; restored?: string; said: string }> {
   const ours = sameState();
   const { h, to: want } = restoreHome(wsId, name, to);
   notRemoving(wsId, name);
@@ -6125,13 +6163,13 @@ export async function restoreApp(wsId: string, name: string, to: unknown): Promi
   restoring.add(key);
   try {
     // One at a time with its deploys, here and wherever else (withApp: its pull and Locals' restart are a change to it).
-    return await withApp(wsId, name, "deploy", () => restoreTo(wsId, name, h, want, ours));
+    return await withApp(wsId, name, "deploy", () => restoreTo(wsId, name, h, want, ours, author));
   } finally {
     restoring.delete(key);
   }
 }
 
-async function restoreTo(wsId: string, name: string, h: AppHosting, want: string, ours: () => boolean): Promise<{ app: HostedApp; restored?: string; said: string }> {
+async function restoreTo(wsId: string, name: string, h: AppHosting, want: string, ours: () => boolean, author: string): Promise<{ app: HostedApp; restored?: string; said: string }> {
   const failed = (e: unknown) => Promise.reject(restoreRefused(e));
   const wanted = await ingot.tree(wsId, name, want).catch(failed);
   held(ours);
@@ -6162,7 +6200,7 @@ async function restoreTo(wsId: string, name: string, h: AppHosting, want: string
   let made: string | undefined;
   let moved = false;
   for (;;) {
-    const r = await ingot.commit(wsId, name, { base: plan.head, message: `Restore ${name} to ${short(want)}`, changes: plan.changes }, authorOf(undefined)).catch(failed);
+    const r = await ingot.commit(wsId, name, { base: plan.head, message: `Restore ${name} to ${short(want)}`, changes: plan.changes }, author).catch(failed);
     held(ours);
     if ("id" in r) {
       made = r.id;

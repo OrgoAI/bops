@@ -32,8 +32,9 @@ export type MemberRole = "viewer" | "admin";
  */
 /**
  * `keys`: their Keys as orgo-web keeps it (OrgoMember.bopsKeys: an Admin's always on), none from an orgo-web that doesn't say.
+ * `coOwner`: an Admin the owner made the same as themself (CO_OWNER_WORDS, lib/member-access.ts isCoOwner).
  */
-export type Person = { id: string; name: string; email?: string; role: MemberRole; guest: boolean; access: MemberAccess; keys?: boolean };
+export type Person = { id: string; name: string; email?: string; role: MemberRole; guest: boolean; access: MemberAccess; keys?: boolean; coOwner?: true };
 
 /**
  * An invite still waiting. `expiresAt`: Unix ms, null from an orgo-web that doesn't say. `link`: the
@@ -106,6 +107,11 @@ export type MembersInfo =
       shared?: { me: string; can: boolean; line?: string };
       /** Whether Bops Cloud carries Keys yet (cloud/protocol.ts CLOUD_CAPS "keys"): "not_yet" until it does, and the sheet says so. Unset: as "on". */
       keysScope?: "on" | "not_yet";
+      /**
+       * orgo-web keeps "Same as owner" for an Admin, and the user is the owner, who alone turns it on or off: the sheet
+       * shows the switch. Unset: no switch (an orgo-web from before it, or an Admin's sheet of a workspace shared with them).
+       */
+      coOwners?: true;
     };
 
 /** Why a members call didn't do what was asked: a code the app acts on, and words to show. */
@@ -134,12 +140,12 @@ export const ROLE_NAMES: Record<MemberRole, string> = { viewer: "Member", admin:
 /** What each role means, under the invite form: an Admin's is the one warning. */
 export const ROLE_LINES: Record<MemberRole, string> = {
   viewer: "Sees and does only what you pick for them.",
-  admin: "Every bot, its computer and your apps, and adding people. Only you can delete this workspace.",
+  admin: "Everything you can do here, approving payments too. Only you can delete this workspace.",
 };
 /** The same, on an Admin's sheet of a workspace shared with them: the apps and the workspace are the owner's. */
 export const ROLE_LINES_SHARED: Record<MemberRole, string> = {
   viewer: "Sees and does only what's picked for them.",
-  admin: "Every bot, its computer and the apps, and adding people. Only the owner can delete this workspace.",
+  admin: "Everything the owner can do here, approving payments too. Only the owner can delete this workspace.",
 };
 
 /** The People sheet's words for an Admin (lib/server/members.ts, components/app/members.tsx). */
@@ -147,15 +153,33 @@ export const ADMIN_WORDS = {
   row: "Every bot, its computer and your apps",
   confirmTitle: (name: string) => `Make ${name} an Admin?`,
   confirmBody:
-    "They can use every bot and its computer as you can, bots made later too, change your apps, and add or remove people. Bots that answer on your Mac answer them too. Only you can delete this workspace or change its plan.",
+    "They can use every bot and its computer as you can, bots made later too, change your apps, approve payments with your money, delete messages, and add or remove people. Bots that answer on your Mac answer them too. Only you can delete this workspace or change its plan.",
   /** The same, in an Admin's sheet of a workspace shared with them (ADMIN_SHEET_WORDS). */
-  confirmBodyShared: "They can use every bot and its computer, bots made later too, change the apps, and add or remove people. Bots on the owner's Mac answer them too. Only the owner can delete this workspace or change its plan.",
+  confirmBodyShared: "They can use every bot and its computer, bots made later too, change the apps, approve payments with the owner's money, delete messages, and add or remove people. Bots on the owner's Mac answer them too. Only the owner can delete this workspace or change its plan.",
   confirm: "Make Admin",
   toMember: "Make Member",
   toMemberTip: "They keep only the bots you picked for them before.",
   toMemberTipShared: "They keep only the bots picked for them before.",
   older: "One of your Macs runs an older Bops. Until it updates, it goes by the bots you picked for them.",
   inviteRoleNotReady: "Orgo can't change a waiting invite yet. Resend it to change the role.",
+};
+
+/**
+ * "Same as owner" (lib/member-access.ts isCoOwner): the owner's switch on an Admin, on the owner's own sheet alone; on an
+ * Admin's sheet of a workspace shared with them, a plain word on the person's row. orgo-web keeps it (lib/server/orgo.ts
+ * MEMBER_CO_OWNER_ROUTE), and may take it only from the owner signed in on orgo.ai, which `session` says.
+ */
+export const CO_OWNER_WORDS = {
+  row: "Same as owner",
+  line: "Can do everything you can here, including spending, except delete or hand over the workspace.",
+  ownerOnly: "Only the owner can choose who is the same as owner.",
+  lowering: "They're the same as owner here, so only the owner can change that.",
+  needsAdmin: "Make them an Admin first.",
+  guest: "Someone who joined with a link can't be the same as owner.",
+  notReady: "Orgo can't keep this yet. Orgo needs an update first.",
+  session: "Orgo takes this only from you, signed in on orgo.ai. Open this workspace's people there to change it.",
+  unreachable: "Couldn't reach Orgo, so this stayed as it was. Try again.",
+  unchanged: "Orgo couldn't change this just now, so it stayed as it was. Try again in a minute.",
 };
 
 /**

@@ -257,10 +257,44 @@ export const ADMIN_POWERS: Readonly<Record<AdminPower, boolean>> = { ownerAsk: t
 /** Each Admin power's switch in Team (Power), which gives it to a Member too. None: an Admin's alone. */
 export const POWER_OF: Readonly<Partial<Record<AdminPower, Power>>> = { ownerAsk: "mac", macAsk: "mac", macThread: "mac", where: "bots", workspace: "workspace", publish: "appSecrets", instructions: "bots" };
 /**
- * Never an Admin's, whatever: the side that does each refuses it (orgo-web, Bops Cloud, the owner's Mac). Deleting the
- * workspace, and handing it over; paying (the owner's card) stays theirs, as orgo-web keeps it.
+ * Never anyone's but the true owner's, a co-owner's included: the side that does each refuses it (orgo-web, Bops Cloud, the
+ * owner's Mac). Deleting the workspace, handing it over, making a co-owner, and the owner's own Orgo account (its plan and
+ * cards, for all their workspaces).
  */
-export const OWNER_ALWAYS = ["deleteWorkspace", "transfer", "makeOwner", "billing", "payment"] as const;
+export const OWNER_ALWAYS = ["deleteWorkspace", "transfer", "makeOwner", "billing"] as const;
+/**
+ * A co-owner: an Admin the owner made the same as themself in this one workspace ("Same as owner" in Team; protocol.ts
+ * WsAccess.coOwner, which orgo-web keeps and only the owner sets). Fails closed: only `true`, and only beside role "admin".
+ */
+export const isCoOwner = (role: unknown, coOwner: unknown): boolean => role === "admin" && coOwner === true;
+/**
+ * Whether orgo-web's word on someone gives them what a co-owner has in Bops: a co-owner, and every Admin with an Orgo account
+ * of their own (the owner's rule: an Admin does everything here but delete the workspace). `keys` is how orgo-web says the
+ * last: true for an Admin of a Bops workspace, never for a share link's guest whatever their role (holdsKeys). Fails closed:
+ * an Admin it says no Keys of, or nothing, stays a plain one. Asked once, where orgo-web's answer is read (cloud/members.ts
+ * accessOf, lib/server/member-acts.ts rankNow): from there on they're carried as a co-owner (`coOwner`).
+ */
+export const adminAsOwner = (role: unknown, coOwner: unknown, keys: unknown): boolean => isCoOwner(role, coOwner) || (role === "admin" && keys === true);
+/**
+ * What's the owner's and a co-owner's here, never a plain Admin's or a Member's, whatever is kept for them (no switch in Team
+ * gives any of it: MemberAccess.can never reads as one). Each is checked by the side that does it:
+ * - payment: an ask to pay, at the bot's screen or in its chat (lib/shared.ts threadAnswerer), and what a bot spends on
+ *   their word (protocol.ts TurnMember.coOwner).
+ * - messages: deleting a chat's messages (cloud/change-routes.ts).
+ * - botAi: which of Bops' own models a Bops bot thinks with (cloud/change-routes.ts, change-apply.ts BOPS_MODELS).
+ * - previewPassword, reapply, restore: a site's Preview password, its variables used now, and an app's code and deploys
+ *   put back as they were (protocol.ts CoOwnerAppAct).
+ * - skills: a skill that follows its label given its own bots (lib/server/shared-skills.ts "bots").
+ * Not here, as they're the owner's own and not this workspace's: their Mac with its files and logins, texts to their phone,
+ * what their bots remember of them (personal memory), their connected accounts, their other workspaces, and their keys for
+ * all their workspaces.
+ */
+export const CO_OWNER_POWERS = ["payment", "messages", "botAi", "previewPassword", "reapply", "restore", "skills"] as const;
+export type CoOwnerPower = (typeof CO_OWNER_POWERS)[number];
+/** Whether someone may do what's only the owner's and a co-owner's here (CO_OWNER_POWERS). */
+export const ownerHere = (role: unknown, coOwner?: unknown): boolean => role === "owner" || isCoOwner(role, coOwner);
+/** What anyone else is told of it. No dashes: the window shows it as it is. */
+export const OWNER_HERE_LINE = "Only the owner, or an Admin with an Orgo account, can do this.";
 /**
  * Keys (protocol.ts SharedWsSlice.keys): add, replace, remove, see and copy the workspace's own keys, and pick which bots
  * use any key it sees. The owner's always; anyone else's as orgo-web says it (`keys`: WsAccess.keys), which is yes for an
@@ -405,6 +439,18 @@ export const hasPower = (power: Power, role: unknown, can?: unknown): boolean =>
 
 /** Every power someone has, as hasPower says. */
 export const powersOf = (role: unknown, can?: unknown): Power[] => POWERS.filter((p) => hasPower(p, role, can));
+
+/**
+ * What a change needs (change-routes.ts): one of Team's switches, or "owner", what's the owner's and a co-owner's alone
+ * (CO_OWNER_POWERS): no switch is called that (POWERS has none), so a plain Admin or a Member never has it, whatever is
+ * kept for them.
+ */
+export type ChangePower = Power | "owner";
+/** The first of `powers` someone doesn't have, as orgo-web says them (`role`, `coOwner`) and Team keeps a Member's (`can`); undefined when they have every one. */
+export const missingPower = (powers: readonly ChangePower[], who: { role: unknown; coOwner?: unknown; can?: unknown }): ChangePower | undefined =>
+  powers.find((p) => (p === "owner" ? !ownerHere(who.role, who.coOwner) : !hasPower(p, who.role, who.can)));
+/** Why a change isn't theirs for want of `missing`. What's the owner's and a co-owner's reads as any change only the owner makes. */
+export const missingWords = (missing: ChangePower) => (missing === "owner" ? "Only the owner can change this." : `The owner or an Admin can let you change ${POWER_WORDS[missing].name} in Team.`);
 
 /** A short line for what someone may change, beside their bots in Team: nothing when none is on. */
 export function powersSummary(can?: Partial<Record<Power, true>>): string {

@@ -629,7 +629,7 @@ test("what Bops Cloud does for a workspace (cloudDoes) is on the owner's state o
     assert.deepEqual((await ws(s.owner, "ws_acme")).cloudDoes, { watches: true }, "not re-mirrored");
     live.close();
     // A newer one: put right.
-    live = await listenAs(s.owner, s.desktop, "0.0.56");
+    live = await listenAs(s.owner, s.desktop, "0.0.57");
     box = live;
     await until(async () => (await ws(s.owner, "ws_acme")).cloudDoes === undefined, "re-mirrored at a new Bops");
   } finally {

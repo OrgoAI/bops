@@ -15,13 +15,17 @@ import {
   cleanAccess,
   cleanName,
   currentFor,
-  hasPower,
+  adminAsOwner,
+  isCoOwner,
   POWER_WORDS,
   fitComputer,
   holdsKeys,
   levelOf,
+  missingPower,
+  missingWords,
   permits,
   threadOwnersOnly,
+  OWNER_HERE_LINE,
   timeOf,
   withEntry,
   writesChat,
@@ -44,6 +48,7 @@ import {
   ADMIN_POWERS_MIN_VERSION,
   ADMIN_PUBLISH_MIN_VERSION,
   CLOUD_PERSONA_MIN_VERSION,
+  CO_OWNER_MIN_VERSION,
   KEY_NAME,
   KEYS_MIN_VERSION,
   MEMBER_NO_KEYS,
@@ -73,8 +78,10 @@ import {
   WS_NOT_SHAREABLE,
   WS_ROLES,
   isAppAct,
+  isCoOwnerAppAct,
   isGithubAct,
   isRemoveAct,
+  jobMinVersion,
   DELETE_CODE_MS,
   INGOT_DOWN,
   REMOVE_APPS_LINE,
@@ -102,10 +109,10 @@ import {
   type WsAccess,
   type WsRole,
 } from "./protocol.ts";
-import { announce, chatPage, chatsSeq, loadState, lockedState, lockUser, recentMessages, removedAfter, sendZipped, writeMessages, type MessageRow } from "./state.ts";
+import { announce, chatPage, chatsSeq, deleteChatMessages, loadState, lockedState, lockUser, recentMessages, removedAfter, sendZipped, writeMessages, type MessageRow } from "./state.ts";
 import { awayFor as tunnelAwayFor, isConnected, queueForMac } from "./tunnel.ts";
 import { appBotsFor, appsFor, appsOpenFor, appThreadsFor, appThreadsOf, ownerAppsOpen, botsOf, chatIdsOf, handedByOthers, keyNamesOf, list, seesEveryBot, sharedHash, sharedMessages, sharedSlice, sliceOf, viewerAccess, computerUseOf, wsOfBot, type SliceViewer } from "./ws-slice.ts";
-import { CHANGES_MIN_VERSION, checkChange, cleanChange } from "./change-routes.ts";
+import { changeRouteOf, CHANGES_MIN_VERSION, checkChange, cleanChange, deleteOf, ONLY_OWNER, powersFor } from "./change-routes.ts";
 import {
   allCloud,
   appActKept,
@@ -246,8 +253,13 @@ function accessOf(body: unknown): WsAccess | null {
     // Keys, from an orgo-web that keeps it: only a real yes or no, which goes for an Admin too (anything else is as if it
     // didn't say, and then an Admin has it: member-access.ts holdsKeys).
     ...(typeof b.keys === "boolean" ? { keys: b.keys } : {}),
+    // What the owner does here, theirs too: a co-owner, and every Admin who isn't a share link's guest (member-access.ts adminAsOwner).
+    ...(adminAsOwner(b.role, b.coOwner, b.keys) ? { coOwner: true as const } : {}),
   };
 }
+
+/** An Admin as their acts and turns carry it (MemberActPayload, TurnMember): `role`, and `coOwner` when orgo-web says they're one. Nothing for anyone else. */
+const adminAs = (a: WsAccess): { role?: "admin"; coOwner?: true } => (a.role === "admin" ? { role: "admin", ...(isCoOwner(a.role, a.coOwner) ? { coOwner: true } : {}) } : {});
 
 /**
  * The caller's access to an Orgo project as orgo-web says it, or null (none, or no such project: orgo-web
@@ -313,7 +325,9 @@ export async function watchable(user: CloudUser, key: string, projectId: string,
  * `adminActs` and `adminPublish`: the owner's Bops takes an Admin's acts, and publishes for them (adminGate). `keyActs`: it
  * takes the "key" act (KEYS_MIN_VERSION), said to someone with Keys. `changes`: it takes the "change" act (change-routes.ts
  * CHANGES_MIN_VERSION), said to anyone but the owner. `github`: the owner's last Mac takes the GitHub acts, and the
- * viewer's own Bops knows them (GITHUB_ACTS_MIN_VERSION: SharedWsSlice.appGithub, and the acts shown on an app).
+ * viewer's own Bops knows them (GITHUB_ACTS_MIN_VERSION: SharedWsSlice.appGithub, and the acts shown on an app). `co`:
+ * what a co-owner may do goes through now (`acts`: coOwnerGate), said to a co-owner, and the viewer's own Bops knows a
+ * co-owner's acts on an app (`seen`: CO_OWNER_MIN_VERSION).
  */
 export const viewerOf = (
   user: CloudUser,
@@ -324,8 +338,11 @@ export const viewerOf = (
   changes = false,
   github: { acts?: boolean; seen?: boolean } = {},
   apps: { jobs?: AppJobKind[]; remove?: boolean; seen?: boolean } = {},
+  co: { acts?: boolean; seen?: boolean } = {},
 ): SliceViewer => ({
   role: access.role,
+  ...(isCoOwner(access.role, access.coOwner) ? { coOwner: true, ...(co.acts ? { coOwnerActs: true } : {}) } : {}),
+  ...(co.seen ? { coOwnerSeen: true } : {}),
   ...(adminActs && access.role !== "owner" ? { adminActs: true } : {}),
   ...(adminPublish && access.role === "admin" ? { adminPublish: true } : {}),
   id: user.id,
@@ -402,6 +419,12 @@ export async function adminGate(owner: string, min = ADMIN_POWERS_MIN_VERSION): 
   if (gates.size > CACHE_MAX) for (const [k, v] of gates) if (now() - v.at > GATE_MS) gates.delete(k);
   return yes;
 }
+
+/**
+ * Whether what a co-owner may do goes through in the owner's workspace `ws`: everything there goes through the cloud (Bops
+ * Cloud does it itself), or the owner's last Mac knows a co-owner (CO_OWNER_MIN_VERSION). Asked only for one.
+ */
+const coOwnerGate = async (target: LiveTarget) => (await cloudAll(target.account, target.ws)) || (await adminGate(target.account, CO_OWNER_MIN_VERSION));
 
 /**
  * Who acts, as the checks below take it: orgo-web's role (asked afresh) and whether the owner's Bops takes an Admin's acts
@@ -491,7 +514,7 @@ export async function watchProject(req: IncomingMessage, res: ServerResponse, us
       }
       unsure = 0;
       if (!now || now.ownerUserId !== target.account || now.bopsWsId !== target.ws) return false;
-      if (now.role !== access.role || now.computerUse !== access.computerUse || now.keys !== access.keys) {
+      if (now.role !== access.role || now.computerUse !== access.computerUse || now.keys !== access.keys || now.coOwner !== access.coOwner) {
         kept.delete(keyOf(user.id, projectId));
         return "end";
       }
@@ -560,6 +583,7 @@ const readState: Route = {
           ? { jobs: config.appJobs(), remove: config.appJobs().includes("remove"), seen }
           : { remove: await adminGate(target.account, CLOUD_ALL_MIN_VERSION), seen }
         : { seen },
+      { acts: isCoOwner(access.role, access.coOwner) && (await coOwnerGate(target)), seen: knowsCoOwner(req) },
     );
     const slice = sharedSlice(blob, target.ws, viewer, views);
     if (views) hub.setViews(target, views);
@@ -685,6 +709,9 @@ export function cleanAct(v: unknown): { key: string; act: MemberAct } | null {
     case "removeSite":
     case "removeLeftOver":
     case "deleteCode":
+    case "password":
+    case "restore":
+    case "reapply":
       return appAct(key, x);
     default:
       return null;
@@ -724,6 +751,13 @@ function appAct(key: string, x: Record<string, unknown>): { key: string; act: Me
       return x.site === undefined && appName(x.leftOver, 80) ? { key, act: { act: "removeLeftOver", app: x.app, leftOver: x.leftOver } } : null;
     case "deleteCode":
       return x.site === undefined ? { key, act: { act: "deleteCode", app: x.app } } : null;
+    // A co-owner's (CoOwnerAppAct): a Preview's password by what to do to it (never one itself), and the changeset to put the app back to.
+    case "password":
+      return x.to === "new" || x.to === "on" || x.to === "off" ? { key, act: { act: "password", app: x.app, ...(typeof x.site === "string" ? { site: x.site } : {}), to: x.to } } : null;
+    case "restore":
+      return x.site === undefined && typeof x.to === "string" && OPAQUE.test(x.to) ? { key, act: { act: "restore", app: x.app, to: x.to } } : null;
+    case "reapply":
+      return { key, act: { act: "reapply", app: x.app, ...(typeof x.site === "string" ? { site: x.site } : {}) } };
   }
   const site = x.site !== undefined ? { site: x.site as string } : {};
   // Where a deploy or a rollback goes: the Preview (none), or Published ("prod": an Admin's, checked as it's taken).
@@ -909,18 +943,25 @@ async function switchesOf(blob: Record<string, unknown>, target: LiveTarget, use
 /**
  * A "change" act checked against the caller's own view (change-routes.ts checkChange): a bot it names one they have at
  * Write, an app its path names one of the workspace's with Your Apps at Write, the org chart only for someone who sees
- * every bot, and every power it needs theirs (member-access.ts hasPower: an Admin has every one). Throws why not.
+ * every bot, and every power it needs theirs (change-routes.ts missingPower: an Admin has every switch, a co-owner the
+ * owner's too). Throws why not; returns what it needs.
  */
 export function changeTouched(blob: Record<string, unknown>, ws: string, slice: ReturnType<typeof sliceOf>, viewer: SliceViewer, access: MemberAccess, act: Extract<MemberAct, { act: "change" }>) {
   const bots = new Set(slice.bots.flatMap((b) => (typeof b.id === "string" && permits(levelOf(access, b.id), "write") ? [b.id] : [])));
   const hosted = slice.workspace?.hostedApps;
   const apps = new Set(appsLevelOf(access) === "write" && hosted && typeof hosted === "object" && !Array.isArray(hosted) ? Object.keys(hosted) : []);
-  const r = checkChange(act, { bots, apps });
+  const chats = new Set(slice.chats.flatMap((c) => (typeof c.id === "string" ? [c.id] : [])));
+  const r = checkChange(act, { bots, apps, chats });
+  // Anyone but the owner and a co-owner is told the same of what's theirs, whether or not what it names is here.
+  const needs = changeRouteOf(act.method, act.path);
+  const owners = needs ? powersFor(needs.route, act.body) : [];
+  if (typeof owners !== "string" && owners.includes("owner") && !isCoOwner(viewer.role, viewer.coOwner)) throw new HttpError(403, ONLY_OWNER, { code: MEMBER_OWNER_ONLY });
   if ("why" in r) throw new HttpError(403, r.why, { code: MEMBER_OWNER_ONLY });
-  const missing = r.powers.find((p) => !hasPower(p, viewer.role, access.can));
-  if (missing) throw new HttpError(403, `The owner or an Admin can let you change ${POWER_WORDS[missing].name} in Team.`, { code: MEMBER_NO_POWER });
+  const missing = missingPower(r.powers, { role: viewer.role, coOwner: viewer.coOwner, can: access.can });
+  if (missing) throw new HttpError(403, missingWords(missing), { code: missing === "owner" ? MEMBER_OWNER_ONLY : MEMBER_NO_POWER });
   if (r.powers.includes("chart") && !seesEveryBot(access, list(blob.bots).flatMap((b) => (typeof b.id === "string" && wsOfBot(b) === ws ? [b.id] : []))))
     throw new HttpError(403, "To change the org chart, you need to see every bot.", { code: MEMBER_NO_POWER });
+  return r;
 }
 
 function botsTouched(blob: Record<string, unknown>, slice: ReturnType<typeof sliceOf>, act: MemberAct, who: Actor = { role: "member", adminActs: false }): string[] {
@@ -1094,6 +1135,11 @@ const knowsAppActs = (req: IncomingMessage) => {
   const v = appVersionOf(req);
   return !!v && !olderThan(v, CLOUD_ALL_MIN_VERSION);
 };
+/** Whether a caller's Bops knows a co-owner's acts on an app (protocol.ts CO_OWNER_MIN_VERSION). */
+const knowsCoOwner = (req: IncomingMessage) => {
+  const v = appVersionOf(req);
+  return !!v && !olderThan(v, CO_OWNER_MIN_VERSION);
+};
 
 /**
  * Each computer the workspace's apps live on asked to share its view of them when the newest one shown is getting old
@@ -1188,6 +1234,11 @@ const actIn: Route = {
     // Off the web: an Admin, or a Member with Remove apps on in Team; its code too (`repo`, Delete its code) an Admin alone.
     if (isRemoveAct(body.act) && role.role !== "admin" && !actor.can?.removeApps) throw new HttpError(403, REMOVE_APPS_LINE, { code: ADMIN_ONLY });
     if (((body.act.act === "remove" && body.act.repo) || body.act.act === "deleteCode") && role.role !== "admin") throw new HttpError(403, ADMIN_LINE, { code: ADMIN_ONLY });
+    // What only the owner does to an app, and a co-owner: theirs by orgo-web's word just now, once it's done here (coOwnerGate).
+    if (isCoOwnerAppAct(body.act)) {
+      if (!isCoOwner(role.role, role.coOwner)) throw new HttpError(403, OWNER_HERE_LINE, { code: MEMBER_OWNER_ONLY });
+      if (!(await coOwnerGate(target))) throw new HttpError(409, OWNER_OLD_LINE, { code: OWNER_BOPS_OLD });
+    }
     const viewer = viewerOf(user!, role, actor.adminActs);
     // Their own view, every item whole and with the owner's ids: what they may act on is only what they're shown.
     const slice = sliceOf(blob, target.ws, viewer);
@@ -1217,7 +1268,9 @@ const actIn: Route = {
     // bots (at Write) and apps (Your Apps at Write), once the owner's Bops takes it (changeTouched).
     else if (body.act.act === "change") {
       if (!(await adminGate(target.account, CHANGES_MIN_VERSION))) throw new HttpError(409, OWNER_OLD_LINE, { code: OWNER_BOPS_OLD });
-      changeTouched(blob, target.ws, slice, viewer, access, body.act);
+      const r = changeTouched(blob, target.ws, slice, viewer, access, body.act);
+      // What's the owner's and a co-owner's: Bops Cloud's where everything goes through it, else the owner's last Mac's once it knows one.
+      if (r.powers.includes("owner") && !(await coOwnerGate(target))) throw new HttpError(409, OWNER_OLD_LINE, { code: OWNER_BOPS_OLD });
     }
     // A bot's keys: Keys, a bot they see (botsTouched). Not Write: Keys is a scope of its own. On, the workspace's own keys
     // alone: one of the owner's own is theirs to give (ownersOwnKey). Off goes for any.
@@ -1290,7 +1343,7 @@ const actIn: Route = {
       // takes it up to STORED_ACT_MS late. (Only a chat act with a messageId is one Bops Cloud wrote already.)
       ...(body.act.act === "answer" ? { stored: true as const } : {}),
       // An Admin, as orgo-web said it just now (asked afresh): the owner's Mac from 0.0.38 gives them every bot. Older Macs go by the entry.
-      ...(role.role === "admin" ? { role: "admin" as const } : {}),
+      ...adminAs(role),
       // A "key" act's: they have Keys (checked above), which the owner's Mac goes by too.
       ...(body.act.act === "key" ? { keys: true as const } : {}),
     };
@@ -1473,7 +1526,7 @@ async function cloudChat(
       projectId,
       ...(role.computerUse !== undefined ? { computerUse: role.computerUse } : {}),
       // An Admin's turn goes by that (turns.ts memberStill): every bot and its computer. A notice that they're not one ends it.
-      ...(role.role === "admin" ? { role: "admin" as const } : {}),
+      ...adminAs(role),
     },
     wsId: target.ws,
     check: (locked, cloud) => {
@@ -1510,7 +1563,7 @@ async function cloudChat(
       stored: true,
       messageId: String(taken.message.id),
       ...(use ? { computer: true as const } : {}),
-      ...(role.role === "admin" ? { role: "admin" as const } : {}),
+      ...adminAs(role),
     };
     // Kept until the Mac opens (a day at most): the message is there already, and the chat says the bot answers then.
     await queue(target.account, "member", payload, `member:${user.id}:${key}`, new Date(Date.now() + STORED_ACT_MS));
@@ -1732,7 +1785,7 @@ function recheck(blob: Record<string, unknown>, o: CloudActOpts): boolean {
 }
 
 /** What an act did under the lock: the state written (null: nothing), the chats' notes, the computers to wake, and a run's asks to wake for. */
-type CloudDone = ActDone & { asks?: { askId: string; desktop: string; chatId: string | null; botId: string; threadId?: string; bot: string }[] };
+type CloudDone = ActDone & { /** Chats whose messages went (a delete): their viewers read them again. */ chats?: string[]; asks?: { askId: string; desktop: string; chatId: string | null; botId: string; threadId?: string; bot: string }[] };
 
 /**
  * A teammate's act other than an app's or a chat message, in a workspace where everything goes through the cloud (turns.ts
@@ -1830,8 +1883,14 @@ async function cloudAct(res: ServerResponse, o: CloudActOpts): Promise<boolean> 
           break;
         }
         case "change": {
-          const ch = applyChange(blob, target.ws, act, who, o.key, now(), { ...(renamed ? { renamed } : {}), chatDone, macOn: env.macOn });
-          done = { blob: ch?.blob ?? null, notes: ch?.said ? [ch.said] : [], wakes: [] };
+          // A chat's messages deleted (a co-owner's): their rows go here, with the chat's summary and the line that says so below.
+          const from = changeRouteOf(act.method, act.path)?.chat;
+          const which = from ? deleteOf(act.body) : null;
+          if (from && !which) throw new HttpError(400, "Which messages?");
+          const again = list(list(blob.workspaces).find((w) => w.id === target.ws)?.changesDone).some((d) => d.key === o.key);
+          const gone = from && which && !again ? await deleteChatMessages(c, account, from, which) : undefined;
+          const ch = applyChange(blob, target.ws, act, who, o.key, now(), { ...(renamed ? { renamed } : {}), chatDone, macOn: env.macOn, ...(gone ? { gone } : {}) });
+          done = { blob: ch?.blob ?? null, notes: ch?.said ? [ch.said] : [], wakes: [], ...(from && gone?.length ? { chats: [from] } : {}) };
           break;
         }
       }
@@ -1851,7 +1910,7 @@ async function cloudAct(res: ServerResponse, o: CloudActOpts): Promise<boolean> 
   }
   const done = out;
   if (done.blob) {
-    announce(account);
+    announce(account, done.chats ? { chats: done.chats, by: "cloud" } : undefined);
     stateWritten(account, done.blob, "cloud");
   }
   // A key turned off: orgo-web too, after the owner's state (so the owner's Mac never sends it back on), tried three times
@@ -1993,7 +2052,7 @@ async function compactChatIn(res: ServerResponse, o: CloudActOpts, who: MemberWh
       // Use its computer as orgo-web said it now, which the job goes by at its claim (turns.ts jobStill).
       ...(o.role.computerUse !== undefined ? { computerUse: o.role.computerUse } : {}),
       projectId: o.projectId,
-      ...(o.role.role === "admin" ? { role: "admin" as const } : {}),
+      ...adminAs(o.role),
     },
     check: (locked) => void recheck(locked, o),
     still,
@@ -2025,6 +2084,11 @@ const settingOf = (h: Record<string, unknown> | null) => (h?.github && typeof h.
 
 /** How a GitHub act on an app says where it publishes, in the app's bot's chat (the folder: "the whole repo" for ""). */
 const whereWords = (g: GithubSetting) => `GitHub ${g.repo}, ${g.branch}, ${g.path ? `folder ${g.path}` : "the whole repo"}`;
+/** What a "password" act asks, in words (never the password). */
+const passwordAsk = (a: { app: string; site?: string; to: "new" | "on" | "off" }) => {
+  const which = `${a.site ?? a.app}'s preview`;
+  return a.to === "new" ? `make a new password for ${which}` : a.to === "on" ? `put a password on ${which}` : `take the password off ${which}`;
+};
 /** What an app's job says in the app's bot's chat as it goes to its computer (Bops' own note). */
 export const jobAsked = (name: string, bot: string, job: AppJob): string => {
   const ask = (what: string) => `${name} asked ${bot}'s computer to ${what}.`;
@@ -2047,6 +2111,12 @@ export const jobAsked = (name: string, bot: string, job: AppJob): string => {
       return ask(`remove ${job.site} from ${job.app}`);
     case "removeLeftOver":
       return ask(`remove the left over ${job.leftOver}`);
+    case "password":
+      return ask(passwordAsk(job));
+    case "restore":
+      return ask(`put ${job.app} back as it was at ${job.to.slice(0, 7)}`);
+    case "reapply":
+      return ask(`build what ${job.app} has published again with its variables`);
   }
 };
 /**
@@ -2133,7 +2203,7 @@ async function githubAct(
       ref: key,
       ...(role.joinedAt !== undefined ? { joinedAt: role.joinedAt } : {}),
       projectId,
-      ...(role.role === "admin" ? { role: "admin" as const } : {}),
+      ...adminAs(role),
       job,
     },
     words: (bot) => jobAsked(who.name, bot, job),
@@ -2163,7 +2233,7 @@ async function githubAct(
     key,
     at: Date.now(),
     act: { act: job.act, app: job.app },
-    ...(role.role === "admin" ? { role: "admin" as const } : {}),
+    ...adminAs(role),
   };
   await queue(target.account, "member", payload, `member:${user.id}:${key}`, new Date(Date.now() + MEMBER_ACT_MS));
   if (!o.still()) {
@@ -2202,6 +2272,12 @@ function jobOf(a: AppJobAct): Exclude<AppJob, { act: "githubLink" | "githubPull"
       return { act: "removeSite", app: a.app, site: a.site };
     case "removeLeftOver":
       return { act: "removeLeftOver", app: a.app, leftOver: a.leftOver };
+    case "password":
+      return { act: "password", app: a.app, ...(a.site ? { site: a.site } : {}), to: a.to };
+    case "restore":
+      return { act: "restore", app: a.app, to: a.to };
+    case "reapply":
+      return { act: "reapply", app: a.app, ...(a.site ? { site: a.site } : {}) };
   }
 }
 
@@ -2238,7 +2314,7 @@ async function appJobAct(
       ref: key,
       ...(role.joinedAt !== undefined ? { joinedAt: role.joinedAt } : {}),
       projectId,
-      ...(role.role === "admin" ? { role: "admin" as const } : {}),
+      ...adminAs(role),
       job,
     },
     words: (b) => jobAsked(who.name, b, job),
@@ -2249,7 +2325,7 @@ async function appJobAct(
       appsTouched(slice, viewer, viewerAccess(slice.workspace, viewer), act, { cloud: true, views: o.views });
     },
     still: o.still,
-    min: CLOUD_ALL_MIN_VERSION,
+    min: jobMinVersion(job),
     // Publish of an app on GitHub: it pushes there, with a GitHub key given to a bot on its computer.
     needsKey: job.act === "deploy" && job.env === "prod" && !!settingOf(h),
     cloud: true,

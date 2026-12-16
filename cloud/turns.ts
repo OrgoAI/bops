@@ -12,7 +12,7 @@ import { HttpError, readBody, readJson, sendJson, type Route } from "./http.ts";
 import { planSigned } from "./plans.ts";
 import { hub, sse, stateWritten } from "./live.ts";
 import { GITHUB_KEY_NAME } from "./github-config.ts";
-import { appsLevelOf, hasPower, levelOf, noUseNote, permits } from "./member-access.ts";
+import { appsLevelOf, hasPower, isCoOwner, levelOf, noUseNote, permits } from "./member-access.ts";
 import {
   APP_CLAIM_BUSY,
   CHAT_AUTO_MIN_VERSION,
@@ -25,10 +25,11 @@ import {
   CLOUD_DOES_PARTS,
   CLOUD_SELF_MIN_VERSION,
   COMPUTER_NOT_READY,
-  GITHUB_ACTS_MIN_VERSION,
+  isCoOwnerAppAct,
   isGithubJob,
   isRemoveJob,
   jobApp,
+  jobMinVersion,
   MEMBER_MAX_TEXT,
   MESSAGE_TAKEN,
   RUNNER_BUILD_HEADER,
@@ -1189,6 +1190,7 @@ const jobRowOf = (job: TurnJob): Record<string, unknown> => ({
   ...("site" in job && typeof job.site === "string" ? { site: job.site } : {}),
   ...("leftOver" in job && typeof job.leftOver === "string" ? { leftOver: job.leftOver } : {}),
   ...("env" in job && job.env === "prod" ? { env: "prod" } : {}),
+  ...("to" in job && typeof job.to === "string" ? { to: job.to } : {}),
 });
 
 /** `o` without its key `k`. */
@@ -1241,6 +1243,17 @@ export function withSiteRemoved(blob: Record<string, unknown>, ws: string, app: 
       return next;
     }),
   };
+}
+
+/** `blob` with a site's Preview password kept as turned off, or on again, on the app's record (lib/hosted-apps.ts AppHosting.passwordOff); as it is when the site is gone. */
+export function withPasswordOff(blob: Record<string, unknown>, ws: string, app: string, site: string, off: boolean): Record<string, unknown> {
+  const h = workspaceIn(blob, ws)?.hostedApps;
+  const rec = isObject(h) && Object.hasOwn(h, app) && isObject(h[app]) ? (h[app] as Record<string, unknown>) : null;
+  if (!rec) return blob;
+  const set = (x: Record<string, unknown>) => (off ? { ...without(without(x, "passwordSet"), "passwordOff"), passwordOff: true } : without(x, "passwordOff"));
+  if (site === app) return withHosting(blob, ws, app, set(rec));
+  if (!list(rec.sites).some((x) => x.name === site)) return blob;
+  return withHosting(blob, ws, app, { ...rec, sites: list(rec.sites).map((x) => (x.name === site ? set(x) : x)) });
 }
 
 /** Why a job ended that its computer never said, by its turn's note (NOTES' keys), as kept on the app. */
@@ -1377,10 +1390,10 @@ export async function runnerVersionOf(c: pg.PoolClient | null, userId: string, b
 /** How long a job that changes nothing live waits for its computer and runs (a deploy to the Preview, settings, a domain, compactChat). */
 export const APP_JOB_DEADLINE_MS = 30 * 60_000;
 /**
- * How long a job turn may wait for its computer: TURN_DEADLINE_MS for the GitHub kinds, the remove kinds and what goes on
- * Published (env "prod"), so a role taken away meanwhile can't leave one waiting long; APP_JOB_DEADLINE_MS for the rest.
+ * How long a job turn may wait for its computer: TURN_DEADLINE_MS for the GitHub kinds, the remove kinds, a co-owner's and
+ * what goes on Published (env "prod"), so a role taken away meanwhile can't leave one waiting long; APP_JOB_DEADLINE_MS for the rest.
  */
-export const jobDeadline = (job: TurnJob): number => (isGithubJob(job) || isRemoveJob(job) || ("env" in job && job.env === "prod") ? TURN_DEADLINE_MS : APP_JOB_DEADLINE_MS);
+export const jobDeadline = (job: TurnJob): number => (isGithubJob(job) || isRemoveJob(job) || isCoOwnerAppAct(job) || ("env" in job && job.env === "prod") ? TURN_DEADLINE_MS : APP_JOB_DEADLINE_MS);
 
 /**
  * Why an app job can't be owed to the app's computer: it lost its computer ("lost"), no bot works on it ("noBot"), its bot
@@ -1418,14 +1431,14 @@ export async function takeAppJob(o: {
   words: (bot: string) => string;
   check: (blob: Record<string, unknown>) => void;
   still?: () => boolean;
-  /** The least Bops its runner must run (GITHUB_ACTS_MIN_VERSION for a GitHub kind, else CLOUD_ALL_MIN_VERSION). */
+  /** The least Bops its runner must run (unset: protocol.ts jobMinVersion). */
   min?: string;
   /** It calls GitHub on the computer (a GitHub kind, a Publish of an app on GitHub). Unset: a GitHub kind's own. */
   needsKey?: boolean;
   /** A workspace where everything goes through the cloud (allCloud): never the owner's Mac. */
   cloud?: boolean;
 }): Promise<AppJobTaken> {
-  const min = o.min ?? (isGithubJob(o.job) ? GITHUB_ACTS_MIN_VERSION : CLOUD_ALL_MIN_VERSION);
+  const min = o.min ?? jobMinVersion(o.job);
   const needsKey = o.needsKey ?? isGithubJob(o.job);
   const cloud = !!o.cloud;
   const taken = await tx(async (c): Promise<AppJobTaken & { written?: Record<string, unknown>; nudge?: string }> => {
@@ -2138,6 +2151,7 @@ function memberStill(blob: Record<string, unknown>, t: TurnRow): "ok" | "gone" |
   // An Admin's, as orgo-web said it then (a role change since sends a notice, which ends the turn); one stored before roles is a member's.
   const viewer: SliceViewer = {
     role: t.member.role === "admin" ? "admin" : "member",
+    ...(isCoOwner(t.member.role, t.member.coOwner) ? { coOwner: true } : {}),
     id: t.member.userId,
     ...(t.member.email ? { email: t.member.email } : {}),
     ...(t.member.joinedAt !== undefined ? { joinedAt: t.member.joinedAt } : {}),
@@ -2156,7 +2170,8 @@ function memberStill(blob: Record<string, unknown>, t: TurnRow): "ok" | "gone" |
  * Whether a job's member may still have it done, by its kind: an app's GitHub job needs Your Apps at Write and the power
  * of Publish (an Admin always, a Member with App secrets); a deploy, rollback, settings or domain Your Apps at Write, and
  * what goes on Published (env "prod") the power of Publish too; a remove Your Apps at Write and Remove apps (an Admin
- * always, a Member with it on), and an Admin for its code too; compacting a chat Write on every bot of the chat, and Use
+ * always, a Member with it on), and an Admin for its code too; a Preview's password, a restore and Published built again a
+ * co-owner alone (TurnMember.coOwner); compacting a chat Write on every bot of the chat, and Use
  * its computer ("noUse" without: it runs on one of its bots' computers).
  */
 function jobStill(blob: Record<string, unknown>, ws: Record<string, unknown> | null, viewer: SliceViewer, job: TurnJob, chatId: string): "ok" | "gone" | "noUse" {
@@ -2178,6 +2193,11 @@ function jobStill(blob: Record<string, unknown>, ws: Record<string, unknown> | n
     case "removeLeftOver":
       if (job.act === "remove" && job.repo) return appsWrite && viewer.role === "admin" ? "ok" : "gone";
       return appsWrite && hasPower("removeApps", viewer.role, access.can) ? "ok" : "gone";
+    // The owner's, and a co-owner's alone.
+    case "password":
+    case "restore":
+    case "reapply":
+      return appsWrite && viewer.coOwner ? "ok" : "gone";
     case "compactChat": {
       const bots = botsOfChat(blob, chatId);
       if (!bots.length || !bots.every((id) => permits(levelOf(access, id), "write"))) return "gone";
@@ -2248,7 +2268,7 @@ async function claim(user: CloudUser, id: string, version: string | null): Promi
     // While its computer's keeper is live (an owner at CLOUD_SELF_MIN_VERSION: selfNote), said as updating, and the
     // runner told to look for its update now (after: nudgeUpdate).
     const job = t.member?.job;
-    if (job && !isGithubJob(job) && (!version || olderThan(version, CLOUD_ALL_MIN_VERSION))) {
+    if (job && !isGithubJob(job) && (!version || olderThan(version, jobMinVersion(job)))) {
       const note = await selfNote(db, user.id, blob, t.desktopId, "oldRunner");
       await db.query("UPDATE bops.chat_turns SET state = 'failed', note = $3, updated_at = now() WHERE user_id = $1 AND id = $2", [user.id, t.id, note]);
       return { refused: { ...t, state: "failed", note }, words: JOB_NOTES[note](ownerOf(blob), nameOf(blob, t.botId)), ...(note === "updating" ? { nudge: true as const } : {}) };
@@ -2398,7 +2418,15 @@ function jobFinished(blob: Record<string, unknown>, t: TurnRow, res: JobResult, 
     case "rollback":
     case "settings":
     case "removeLeftOver":
+    case "restore":
+    case "reapply":
       return jobEnded(blob, t, res.ok, res.said);
+    // Whether it's off is the owner's word on the app's record, which no runner writes (computer-scope.ts HOSTING_RUN): kept
+    // here as its computer says it's done, so no later deploy puts a password back on one turned off.
+    case "password": {
+      const ended = jobEnded(blob, t, res.ok, res.said);
+      return ended && res.ok ? withPasswordOff(ended, t.wsId, job.app, job.site ?? job.app, job.to === "off") : ended;
+    }
     // The domain its computer pointed, by name (Sam pointed shop.example.com at it), as Mac mode keeps it.
     case "domain":
       return jobEnded(blob, t, res.ok, res.said, res.ok && res.domain ? { domain: res.domain } : {});

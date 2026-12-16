@@ -15,6 +15,9 @@ import { post } from "./ui";
  * - Gone at once (deletedDays 0, the default): nothing is kept to put back, so the delete waits out its Undo
  *   here before it's sent (hidden meanwhile), and Undo just doesn't send it. Leaving the chat's window sends it
  *   at once. Delete all messages, asked first, goes at once either way.
+ * In a workspace someone shared with the user, where the owner made them the same as themself (lib/shared.ts coOwnerHere),
+ * a delete always waits out its Undo here, then goes to the owner's chat through Bops Cloud (lib/server/change-relay.ts):
+ * there's nothing to put back from here, so its line offers Undo only until it's sent.
  * What was kept between us never comes back (no copy holds it): the line says how many of those went for good.
  */
 
@@ -39,6 +42,8 @@ export type Gone = {
   /** How many of them no copy holds, as they were kept between us: gone for good. */
   between: number;
   busy?: boolean;
+  /** Sent on to a shared workspace's chat (hidden here until it's gone there). */
+  sent?: true;
   /** It didn't go (shown again, with why), or didn't come back. */
   failed?: true;
   error?: string;
@@ -46,7 +51,9 @@ export type Gone = {
 
 const url = (chatId: string) => `/api/chats/${encodeURIComponent(chatId)}/messages`;
 const bodyOf = (g: Pick<Gone, "all" | "ids">) => (g.all ? { all: true } : { ids: g.ids });
-type Answer = { deleted?: number; restore?: string | null; between?: number; error?: string };
+type Answer = { deleted?: number; restore?: string | null; between?: number; sent?: boolean; error?: string };
+/** How long one sent to a shared workspace stays hidden here: its chat loses it once the owner's side has done it. */
+const SHARED_HIDE_MS = 20_000;
 
 /** The deletes of the chat view, and what they hide until they're sent or undone. */
 export function useMessageDeletes(state: AppState) {
@@ -57,7 +64,7 @@ export function useMessageDeletes(state: AppState) {
   useLayoutEffect(() => {
     live.current = gone;
   });
-  const keeps = privacyOf(state).deletedDays > 0;
+  const keeps = !state.shared && privacyOf(state).deletedDays > 0;
 
   const patch = (key: string, p: Partial<Gone>) => setGone((list) => list.map((x) => (x.key === key ? { ...x, ...p } : x)));
   const stopTimer = (key: string) => {
@@ -68,9 +75,9 @@ export function useMessageDeletes(state: AppState) {
     stopTimer(key);
     setGone((list) => list.filter((x) => x.key !== key));
   };
-  const later = (key: string, fn: () => void) => {
+  const later = (key: string, fn: () => void, ms = UNDO_MS) => {
     stopTimer(key);
-    timers.current.set(key, setTimeout(fn, UNDO_MS));
+    timers.current.set(key, setTimeout(fn, ms));
   };
 
   /** Sent: the server's answer, or the line says it didn't go (and the messages show again). */
@@ -104,14 +111,19 @@ export function useMessageDeletes(state: AppState) {
     if (g.waiting) {
       later(key, () => {
         patch(key, { waiting: false, busy: true });
-        void send({ ...g, waiting: false }).then((out) => out && drop(key));
+        void send({ ...g, waiting: false }).then((out) => {
+          if (!out) return;
+          if (!out.sent) return drop(key);
+          patch(key, { sent: true });
+          later(key, () => drop(key), SHARED_HIDE_MS);
+        });
       });
       return;
     }
     void send(g).then((out) => {
       if (!out) return;
-      patch(key, { restore: out.restore ?? null, between: out.between ?? 0, count: out.deleted ?? g.count });
-      later(key, () => drop(key));
+      patch(key, { restore: out.restore ?? null, between: out.between ?? 0, count: out.deleted ?? g.count, ...(out.sent ? { sent: true as const } : {}) });
+      later(key, () => drop(key), out.sent ? SHARED_HIDE_MS : UNDO_MS);
     });
   };
 

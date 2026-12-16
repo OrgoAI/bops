@@ -1,5 +1,6 @@
 import "server-only";
 import { sharedSkillsWho } from "@/lib/shared";
+import { OWNER_HERE_LINE } from "@/lib/member-access";
 import { keptLabel } from "@/lib/skill-labels";
 import type { SkillKind, SkillRef, SkillRisk } from "@/lib/types";
 import { orgoHeaders } from "./app-version";
@@ -21,9 +22,10 @@ import { folderPayload, localKind, remoteType, SkillError } from "./workspace-sk
  * What an Admin does here: list and read every skill (its SKILL.md, its files, its versions), publish a draft (orgo-web's
  * PATCH status), import a folder from this Mac as a new draft, update one from a folder (its next version, published at
  * once, after they said so), roll back, delete, give a skill that names its bots to one more or one fewer, and approve or
- * take back a script (orgo-web takes an approval only from a person: this Bops's sign in with Orgo is theirs). Labels,
- * which bots have which label (Who has what) and a bot's proposed changes stay the owner's, in their own window. Bodies
- * and files are never logged here.
+ * take back a script (orgo-web takes an approval only from a person: this Bops's sign in with Orgo is theirs). A co-owner
+ * ("Same as owner") also gives a skill that follows its label its own bots. Labels, which bots have which label (Who has
+ * what) and a bot's proposed changes are kept in the owner's Bops, so they're done in the owner's window. Bodies and files
+ * are never logged here.
  */
 
 /** The line for what stays the owner's in a shared workspace (labels, Who has what, a bot's proposals). */
@@ -240,12 +242,23 @@ export async function sharedSkillAct(b: Json): Promise<Json> {
       if (!open.botIds.includes(botId)) throw new SkillError("That bot isn't in this workspace.", 404);
       const x = await findRemote(pid, kind, slug);
       const now = Array.isArray(x.bot_ids) ? x.bot_ids : [];
-      // One that names no bots follows its label (lib/skill-labels.ts botHasSkill): whose label is the owner's to say.
+      // One that names no bots follows its label (lib/skill-labels.ts botHasSkill): whose label is the owner's to say. A
+      // co-owner gives it its own bots first (action "bots").
       if (!now.length) throw new SkillError(BY_LABEL, 403);
       const next = b.on ? [...new Set([...now, botId])] : now.filter((id) => id !== botId);
       if (!next.length) throw new SkillError("At least one bot keeps it. Delete it instead.");
       const got = await orgoSkills<{ skill?: RemoteSkill }>(pid, `/${encodeURIComponent(x.id)}`, { method: "PATCH", body: { bot_ids: next, if_updated_at: x.updated_at }, skill: true });
       return { ref: refOf({ ...x, ...(got.skill ?? {}), bot_ids: got.skill?.bot_ids ?? next }) };
+    }
+    case "bots": {
+      // A skill that follows its label given its own bots instead, all at once: the owner's, and a co-owner's here.
+      if (!open.coOwner) throw new SkillError(OWNER_HERE_LINE, 403);
+      const ids = Array.isArray(b.botIds) ? [...new Set(b.botIds.filter((id): id is string => typeof id === "string"))] : [];
+      if (!ids.length) throw new SkillError("Pick at least one bot.");
+      if (!ids.every((id) => open.botIds.includes(id))) throw new SkillError("That bot isn't in this workspace.", 404);
+      const x = await findRemote(pid, kind, slug);
+      const got = await orgoSkills<{ skill?: RemoteSkill }>(pid, `/${encodeURIComponent(x.id)}`, { method: "PATCH", body: { bot_ids: ids, if_updated_at: x.updated_at }, skill: true });
+      return { ref: refOf({ ...x, ...(got.skill ?? {}), bot_ids: got.skill?.bot_ids ?? ids }) };
     }
     case "approve": {
       const sha256 = str(b.sha256) ?? "";

@@ -9,7 +9,7 @@ import { Fold } from "./fold";
 import { useEffect, useState } from "react";
 import { GITHUB_ACT_KINDS, type AppJobKind, type MemberAppAct, type SharedApp, type SharedAppRemoval, type SharedApps, type SharedRoom } from "@/cloud/protocol";
 import { DOMAIN_WORDS } from "@/lib/hosted-apps";
-import { REPLY_WAITS_LINE } from "@/lib/shared";
+import { coOwnerHere, REPLY_WAITS_LINE } from "@/lib/shared";
 import type { AppState } from "@/lib/types";
 import { GithubForm, ghFormOf, ghMirrorOf, NO_GH_FORM, type GhForm } from "./github-form";
 import { PasswordShown } from "./preview-password";
@@ -48,6 +48,9 @@ const TRIED: Partial<Record<MemberAppAct["act"] | "publish", string>> = {
   removeSite: "remove a site",
   removeLeftOver: "remove a left over",
   deleteCode: "delete its code",
+  password: "change its preview's password",
+  restore: "put it back",
+  reapply: "build what's published again",
 };
 /** What a member asked its computer to do, as "<who> asked its computer to …" says it (SHARED_APPS_WORDS.asked), by act. */
 const ASKED: Partial<Record<MemberAppAct["act"], string>> = {
@@ -60,6 +63,9 @@ const ASKED: Partial<Record<MemberAppAct["act"], string>> = {
   remove: "remove it",
   removeSite: "remove a site",
   removeLeftOver: "remove a left over",
+  password: "change its preview's password",
+  restore: "put it back as it was",
+  reapply: "build what's published again",
 };
 
 /** Every word the shared page says (the tests read them for dashes and the old name). */
@@ -101,7 +107,7 @@ export const SHARED_APPS_WORDS = {
   publishGithub: (g: { repo: string; branch: string }) => `Publish sends it to GitHub (${g.repo}, ${g.branch}), where its own deploy puts it live.`,
   /** As an Admin confirms Publish: its domains aren't pointed at Orgo yet, so a published change isn't what their visitors see. */
   publishWaiting: (domains: string, many = false) => `Visitors to ${domains} won't see a publish until ${many ? "their" : "its"} DNS points at Orgo.`,
-  acted: (who: string, a: Pick<MemberAppAct, "act" | "site"> & { domain?: string; env?: "prod"; leftOver?: string }) => {
+  acted: (who: string, a: Pick<MemberAppAct, "act" | "site"> & { domain?: string; env?: "prod"; leftOver?: string; to?: string }) => {
     switch (a.act) {
       case "deploy":
         return a.env === "prod" ? `${who} published it` : `${who} deployed it`;
@@ -123,6 +129,12 @@ export const SHARED_APPS_WORDS = {
         return `${who} removed the left over ${a.leftOver ?? ""}`.trimEnd();
       case "deleteCode":
         return `${who} deleted its code`;
+      case "password":
+        return a.to === "off" ? `${who} took the password off its preview` : a.to === "on" ? `${who} put a password on its preview` : `${who} made a new password for its preview`;
+      case "restore":
+        return `${who} put it back as it was at ${shortId(a.to ?? "")}`;
+      case "reapply":
+        return `${who} built what's published again`;
       default:
         return `${who} pointed ${a.domain ?? "a domain"} at it`;
     }
@@ -148,6 +160,23 @@ export const SHARED_APPS_WORDS = {
   remove: "Remove",
   keep: "Keep",
   removing: "Removing…",
+  /** What the owner does to an app, for a co-owner (CoOwnerPart): its Preview's password, putting it back, and its variables applied. */
+  password: "Preview password",
+  passwordNew: "New password",
+  passwordOff: "Turn it off",
+  passwordOn: "Turn it on",
+  passwordIsOff: "Off. Anyone with the link can open it.",
+  passwordNewAsk: (site: string) => `Make a new password for ${site}'s preview? Anyone using the old one is asked again.`,
+  passwordOffAsk: (site: string) => `Take the password off ${site}'s preview? Anyone with its link can open it.`,
+  putBack: "Put the whole app back",
+  putBackLine: "Puts its code back as it was at an earlier change, as a new change, so nothing is lost. Publish stays as it is.",
+  putBackTo: "Put back to here",
+  putBackAsk: (app: string, id: string) => `Put ${app} back as it was at ${id}? Every change after it is undone, in one new change.`,
+  putBackYes: "Put it back",
+  puttingBack: "Sending…",
+  variables: "Variables",
+  variablesLine: "Builds what's published again, so its variables as they are now apply.",
+  applyVariables: "Apply variables",
   /** An app someone removed (SharedApps.removed), at the top of the page. */
   removed: (who: string, app: string) => `${who} removed ${app}`,
   codeLeft: "Its code is still in Ingot.",
@@ -204,10 +233,10 @@ export function actLine(a: NonNullable<SharedApp["acts"]>[number]) {
   return `${a.ok ? W.acted(a.name, a) : W.tried(a.name, a.act === "deploy" && a.env === "prod" ? "publish" : a.act, a.said ?? W.failed)} · ${asOf(a.at)}`;
 }
 /**
- * What a GitHub act or a remove that went says of itself (how many changes came in, files that go up with the next
- * Publish, what Orgo kept of a site taken down), under its line.
+ * What a GitHub act, a remove or a co-owner's act that went says of itself (how many changes came in, files that go up
+ * with the next Publish, what Orgo kept of a site taken down, what a restore undid), under its line.
  */
-const saysMore = (act: string) => act === "github" || act === "githubLink" || act === "githubPull" || act === "removeSite" || act === "removeLeftOver";
+const saysMore = (act: string) => act === "password" || act === "restore" || act === "reapply" || act === "github" || act === "githubLink" || act === "githubPull" || act === "removeSite" || act === "removeLeftOver";
 
 const BUTTON = "rounded-full px-3 py-1 text-[12px] font-medium leading-4 disabled:opacity-50";
 
@@ -292,7 +321,7 @@ export function SharedAppsPage({ state }: { state: AppState }) {
         <div className={appList}>
           {apps.list.map((a) => {
             const on = rooms.find((x) => x.r.appNames.includes(a.name));
-            return <SharedAppCard key={a.name} app={a} apps={apps} publish={publish} github={github} jobs={jobs} remove={remove} admin={admin} acts={(state.shared?.appActs ?? []).filter((x) => x.act.app === a.name)} room={on && roomHeld(on.r, on.computer, sharedTakes(a), W)} />;
+            return <SharedAppCard key={a.name} app={a} apps={apps} publish={publish} github={github} jobs={jobs} remove={remove} admin={admin} coOwner={write && coOwnerHere(state)} acts={(state.shared?.appActs ?? []).filter((x) => x.act.app === a.name)} room={on && roomHeld(on.r, on.computer, sharedTakes(a), W)} />;
           })}
         </div>
       )}
@@ -359,6 +388,7 @@ function SharedAppCard({
   jobs,
   remove = false,
   admin = false,
+  coOwner = false,
   room,
 }: {
   app: SharedApp;
@@ -371,6 +401,8 @@ function SharedAppCard({
   /** Remove app, a site or a left over (SharedOpen.appRemove). */
   remove?: boolean;
   admin?: boolean;
+  /** A co-owner (lib/shared.ts coOwnerHere): what the owner does to an app too (CoOwnerPart). */
+  coOwner?: boolean;
   room?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -504,6 +536,7 @@ function SharedAppCard({
           {write && github && <GithubPart app={a} busy={busy} onSend={(act) => void send(act)} />}
           {write && can("settings") && a.settings && <AppDisclosure title="Settings"><SettingsPart app={a} disabled={!!going} onSave={(act) => void send(act)}/></AppDisclosure>}
           {write && can("domain") && !!apps.owned?.length && <DomainPart app={a} owned={apps.owned} disabled={!!going} onUse={(act) => void send(act)} />}
+          {coOwner && <CoOwnerPart app={a} busy={busy} can={can} onSend={send} />}
           {write && remove && <RemovePart app={a} admin={admin} busy={busy} can={can} onSend={send} />}
             <span className="text-[12px] text-pencil">{[W.noVariables, W.noLogs, W.noBuying].join(" ")}</span>
           </div>}/>
@@ -596,6 +629,97 @@ function RemovePart({ app: a, admin, busy, can, onSend }: { app: SharedApp; admi
         />
       )}
     </div>
+  );
+}
+
+/** How many of its changes a co-owner may put the app back to, newest first. */
+const PUT_BACK_SHOWN = 8;
+/**
+ * What the owner does to an app, for a co-owner (SharedOpen.coOwner), each kind only where it's done now (`can`): each
+ * site's Preview password made new, on or off; the whole app put back as it was at an earlier change; and what's published
+ * built again with its variables as they are now. Asked once more where it undoes or opens something. Done by the app's own
+ * computer, or by the owner's Bops in a workspace on their Mac, and said on the app's line as every act is.
+ */
+function CoOwnerPart({ app: a, busy, can, onSend }: { app: SharedApp; busy: boolean; can: (kind: AppJobKind) => boolean; onSend: (act: MemberAppAct) => Promise<boolean> }) {
+  const [asking, setAsking] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const off = busy || sending;
+  const go = async (act: MemberAppAct) => {
+    setSending(true);
+    const ok = await onSend(act);
+    setSending(false);
+    if (ok) setAsking(null);
+  };
+  const btn = `${BUTTON} shadow-[0_0_0_1px_#E2E2DF]`;
+  const site = (name: string) => (name !== a.name ? { site: name } : {});
+  const previews = can("password") ? (a.sites ?? []).filter((s) => !!s.preview) : [];
+  const published = can("reapply") ? (a.sites ?? []).filter((s) => !!s.serving) : [];
+  // (The newest is where it is now: nothing to put back.)
+  const earlier = can("restore") ? (a.commits ?? []).filter((v) => v.id !== a.head?.id).slice(0, PUT_BACK_SHOWN) : [];
+  return (
+    <>
+      {!!previews.length && (
+        <Part title={W.password}>
+          {previews.map((s) => (
+            <span key={s.name} data-co-password={s.name} className="flex flex-col gap-1">
+              <span className="flex flex-wrap items-center gap-2 text-[12.5px] leading-[18px]">
+                <span className="font-medium">{s.name}</span>
+                {s.previewProtected ? (
+                  <>
+                    {s.previewPassword && <PasswordShown password={s.previewPassword} />}
+                    <button type="button" data-password-new disabled={off} onClick={() => setAsking(`new:${s.name}`)} className={btn}>
+                      {W.passwordNew}
+                    </button>
+                    <button type="button" data-password-off disabled={off} onClick={() => setAsking(`off:${s.name}`)} className={btn}>
+                      {W.passwordOff}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[#6B6B6B]">{W.passwordIsOff}</span>
+                    <button type="button" data-password-on disabled={off} onClick={() => void go({ act: "password", app: a.name, ...site(s.name), to: "on" })} className={btn}>
+                      {W.passwordOn}
+                    </button>
+                  </>
+                )}
+              </span>
+              {asking === `new:${s.name}` && <InlineConfirm text={W.passwordNewAsk(s.name)} action={W.passwordNew} cancel={W.keep} doing={W.puttingBack} busy={sending} onConfirm={() => void go({ act: "password", app: a.name, ...site(s.name), to: "new" })} onCancel={() => setAsking(null)} />}
+              {asking === `off:${s.name}` && <InlineConfirm text={W.passwordOffAsk(s.name)} action={W.passwordOff} cancel={W.keep} doing={W.puttingBack} busy={sending} onConfirm={() => void go({ act: "password", app: a.name, ...site(s.name), to: "off" })} onCancel={() => setAsking(null)} />}
+            </span>
+          ))}
+        </Part>
+      )}
+      {!!published.length && (
+        <Part title={W.variables}>
+          <span className="text-[12px] text-[#9A9A98]">{W.variablesLine}</span>
+          <span className="flex flex-wrap items-center gap-2">
+            {published.map((s) => (
+              <button key={s.name} type="button" data-apply-variables={s.name} disabled={off} onClick={() => void go({ act: "reapply", app: a.name, ...site(s.name) })} className={btn}>
+                {published.length > 1 ? `${W.applyVariables}, ${s.name}` : W.applyVariables}
+              </button>
+            ))}
+          </span>
+        </Part>
+      )}
+      {!!earlier.length && (
+        <AppDisclosure title={W.putBack}>
+          <div data-put-back className="flex flex-col gap-1.5">
+            <span className="text-[12px] text-[#9A9A98]">{W.putBackLine}</span>
+            {earlier.map((v) => (
+              <span key={v.id} className="flex flex-col gap-1">
+                <span className="flex items-center gap-2 text-[12.5px] leading-[18px]">
+                  <span className="min-w-0 flex-1 truncate">{[shortId(v.id), v.message.split("\n")[0], v.author].filter(Boolean).join(" · ")}</span>
+                  <button type="button" data-put-back-to={v.id} disabled={off} onClick={() => setAsking(`to:${v.id}`)} className={btn}>
+                    {W.putBackTo}
+                  </button>
+                </span>
+                {asking === `to:${v.id}` && <InlineConfirm text={W.putBackAsk(a.name, shortId(v.id))} action={W.putBackYes} cancel={W.keep} doing={W.puttingBack} busy={sending} onConfirm={() => void go({ act: "restore", app: a.name, to: v.id })} onCancel={() => setAsking(null)} />}
+              </span>
+            ))}
+          </div>
+        </AppDisclosure>
+      )}
+    </>
   );
 }
 

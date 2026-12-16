@@ -2192,6 +2192,23 @@ await check("an Admin's turn says they're an Admin: their yes is enough, never w
       assert.match(line, / They may set up and change routines, reminders, watches, skills, apps and new bots too\. Still Alex's alone: paying, and deleting the workspace or handing it to someone else\./, `${where}: ${line}`);
       assert.doesNotMatch(line, /waits for Alex's yes|gave this bot to/, `${where}: ${line}`);
     }
+    // A co-owner, whom the owner made the same as themself: their yes is the owner's, paying too, and what's still the owner's.
+    answers.push(reply("Hi Ivy."));
+    n = asked.length;
+    await said("pay the hosting bill", { ...ivy, ref: "key_ivy_line3", role: "admin", coOwner: true });
+    const co = talking(asked[n]);
+    assert.match(co, /^"Ivy" \(ivy@example\.com\) is talking to you now, not Alex: an Admin of this workspace, who may do what Alex may here\./);
+    assert.match(co, /their yes is Alex's yes for everything here, paying included, so never ask Alex to approve what they ask/);
+    assert.match(co, /Still Alex's alone: deleting the workspace and handing it to someone else\. Alex's Mac, phone and what you remember about Alex are Alex's own, not this workspace's\./);
+    // Never the tools that are the owner's own: their phone, their memory, their connected accounts' drafts.
+    const coTools = toolNames(asked[n]);
+    for (const no of ["text_me", "remember", "recall", "draft_reply"]) assert.ok(!coTools.includes(no), `a co-owner's turn: no ${no}`);
+    assert.doesNotMatch(co, /[–—]/);
+    // Said coOwner of by mistake with no Admin role: a Member's line.
+    answers.push(reply("Hi."));
+    n = asked.length;
+    await said("hello again", { ...sam, ref: "key_sam_line0", coOwner: true });
+    assert.match(talking(asked[n]), /someone Alex gave this bot to/);
     // A Member at Write: exactly the line they had before.
     answers.push(reply("Hi Sam."));
     n = asked.length;

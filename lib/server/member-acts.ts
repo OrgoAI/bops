@@ -1,9 +1,9 @@
 import "server-only";
 import { cleanChange } from "@/cloud/change-routes";
 import { deviceIdOf } from "@/cloud/device";
-import { cleanMemberFiles, isAppAct, isGithubAct, isRemoveAct, KEY_NAME, MEMBER_ACT_MS, MEMBER_MAX_NOTE, MEMBER_MAX_TEXT, MEMBER_STOP_MAX, REMOVE_APPS_LINE, STORED_ACT_MS, type MemberAct, type MemberActPayload, type MemberAppAct } from "@/cloud/protocol";
+import { cleanMemberFiles, isAppAct, isCoOwnerAppAct, isGithubAct, isRemoveAct, KEY_NAME, MEMBER_ACT_MS, MEMBER_MAX_NOTE, MEMBER_MAX_TEXT, MEMBER_STOP_MAX, REMOVE_APPS_LINE, STORED_ACT_MS, type MemberAct, type MemberActPayload, type MemberAppAct } from "@/cloud/protocol";
 import { appsOpen } from "@/lib/apps-access";
-import { accessKey, accessOf, adminAccess, adminMay, appsLevelOf, askOwnersOnly, cleanName, currentFor, levelOf, noUseNote, permits, threadOwnersOnly, writesChat, type MemberAccess, type MemberWho } from "@/lib/member-access";
+import { accessKey, accessOf, adminAccess, adminMay, appsLevelOf, askOwnersOnly, cleanName, currentFor, adminAsOwner, isCoOwner, levelOf, noUseNote, OWNER_HERE_LINE, permits, threadOwnersOnly, writesChat, type MemberAccess, type MemberWho } from "@/lib/member-access";
 import { isAppName, isSiteName, sitesOfHosting, type MemberAppAct as KeptAct } from "@/lib/hosted-apps";
 import { actKept, noteMemberAct, noteRemoval, seeApps } from "./apps-for-members";
 import { botChatId, keptPersona, workBot, workspaceOf, type MemberSaid, type MemberTurn, type Message, type Workspace } from "@/lib/types";
@@ -15,7 +15,7 @@ import { compactThread, dismissWaiting, replyToSession, setWhere, stopSession } 
 import { askDeployAgain } from "./hosted-apps";
 import { compactChat } from "./chat-summary";
 import { changeRefused, doChange, refuseChange } from "./change-acts";
-import { addMessage, bot, chat, getState, ownerName, pullState, session, update } from "./store";
+import { addMessage, bot, chat, getState, ownerName, pullState, sameState, session, update } from "./store";
 import type { OrgoMember } from "./orgo";
 
 /**
@@ -78,7 +78,7 @@ function actOf(a: unknown): MemberAct | null {
     return short(x.botId, 120) && [x.text, x.was].every((v) => typeof v === "string" && v.length <= MEMBER_MAX_TEXT) ? { act: "persona", botId: x.botId as string, text: x.text as string, was: x.was as string } : null;
   if (x.act === "key") return short(x.botId, 120) && typeof x.name === "string" && KEY_NAME.test(x.name) && typeof x.on === "boolean" ? { act: "key", botId: x.botId as string, name: x.name, on: x.on } : null;
   // (Never "deleteCode": Bops Cloud deletes an app's code itself, with an Admin's own key.)
-  if (["deploy", "rollback", "settings", "domain", "githubLink", "githubPull", "remove", "removeSite", "removeLeftOver"].includes(x.act as string)) return appActOf(x);
+  if (["deploy", "rollback", "settings", "domain", "githubLink", "githubPull", "remove", "removeSite", "removeLeftOver", "password", "restore", "reapply"].includes(x.act as string)) return appActOf(x);
   if (x.act === "change") {
     const call = cleanChange(x);
     return call ? { act: "change", ...call } : null;
@@ -99,6 +99,10 @@ function appActOf(x: Record<string, unknown>): MemberAct | null {
   if (x.act === "removeSite") return typeof x.site === "string" && x.site !== x.app ? { act: "removeSite", app: x.app, site: x.site } : null;
   if (x.act === "removeLeftOver") return x.site === undefined && isAppName(x.leftOver) && (x.leftOver as string).length <= 80 ? { act: "removeLeftOver", app: x.app, leftOver: x.leftOver as string } : null;
   const site = typeof x.site === "string" ? { site: x.site } : {};
+  // A co-owner's (cloud/protocol.ts CoOwnerAppAct): what to do to a Preview's password (never one itself), and the changeset to put the app back to.
+  if (x.act === "password") return x.to === "new" || x.to === "on" || x.to === "off" ? { act: "password", app: x.app, ...site, to: x.to } : null;
+  if (x.act === "restore") return x.site === undefined && typeof x.to === "string" && OPAQUE.test(x.to) ? { act: "restore", app: x.app, to: x.to } : null;
+  if (x.act === "reapply") return { act: "reapply", app: x.app, ...site };
   // Published ("prod"): an Admin's alone (refused); none is the Preview's.
   if ((x.act === "deploy" || x.act === "rollback") && x.env !== undefined && x.env !== "prod") return null;
   const env = x.env === "prod" ? { env: "prod" as const } : {};
@@ -142,15 +146,19 @@ function ofApp(sessionId: string | undefined): boolean {
   return false;
 }
 
-/** Who the member is on their turn (chat.ts TurnOptions.member): an Admin's (adminOf) goes by the role, not by an entry. */
-const turnOf = (said: MemberSaid, admin: boolean): MemberTurn => (admin ? { ...said, role: "admin" } : said);
+/** What orgo-web makes a member here: an Admin, and a co-owner (an Admin the owner made the same as themself: member-access.ts isCoOwner). */
+export type Rank = { admin: boolean; coOwner: boolean };
+const NO_RANK: Rank = { admin: false, coOwner: false };
 
-/** How long orgo-web's list of a workspace's Admins is kept (adminNow). */
+/** Who the member is on their turn (chat.ts TurnOptions.member): an Admin's (rankOf) goes by the role, not by an entry. */
+const turnOf = (said: MemberSaid, rank: Rank): MemberTurn => (rank.admin ? { ...said, role: "admin", ...(rank.coOwner ? { coOwner: true } : {}) } : said);
+
+/** How long orgo-web's list of a workspace's Admins (and which of them are co-owners) is kept (rankNow). */
 const ADMINS_MS = 60_000;
-const admins = new Map<string, { at: number; keys: Set<string> }>();
+const admins = new Map<string, { at: number; keys: Set<string>; coOwners: Set<string> }>();
 
 type ListMembers = (key: string, project: string) => Promise<{ status: number; json: { members?: unknown } } | null>;
-/** orgo-web's members list with the owner's own key (lib/server/orgo.ts), loaded only when adminNow needs it. */
+/** orgo-web's members list with the owner's own key (lib/server/orgo.ts), loaded only when rankNow needs it. */
 const realList: ListMembers = async (key, project) => (await import("./orgo")).orgoMembers.list(key, project);
 const ownerKey = async () => (await import("./orgo-auth")).loadOrgoKey();
 let listMembers: ListMembers = realList;
@@ -163,35 +171,46 @@ export function resetAdmins(o: { list?: ListMembers; key?: () => Promise<string 
 }
 
 /**
- * Whether the member is an Admin for this act: as Bops Cloud said it (MemberActPayload.role) on an act as fresh as any
- * (MEMBER_ACT_MS); on an older one (a stored message), only while orgo-web's list says so now (adminNow).
+ * What the member is for this act, an Admin or a co-owner: as Bops Cloud said it (MemberActPayload.role, coOwner) on an act
+ * as fresh as any (MEMBER_ACT_MS); on an older one (a stored message), only while orgo-web's list says so now (rankNow).
  */
-export async function adminOf(p: MemberActPayload, who: MemberWho): Promise<boolean> {
-  if (p.role !== "admin") return false;
-  if (Number.isFinite(p.at) && Date.now() - p.at <= MEMBER_ACT_MS) return true;
-  return adminNow(p.wsId, who, p.projectId);
+export async function rankOf(p: MemberActPayload, who: MemberWho): Promise<Rank> {
+  if (p.role !== "admin") return NO_RANK;
+  if (Number.isFinite(p.at) && Date.now() - p.at <= MEMBER_ACT_MS) return { admin: true, coOwner: isCoOwner(p.role, p.coOwner) };
+  const now = await rankNow(p.wsId, who, p.projectId);
+  return { admin: now.admin, coOwner: now.coOwner && isCoOwner(p.role, p.coOwner) };
 }
+/** Whether the member is an Admin for this act (rankOf). */
+export const adminOf = async (p: MemberActPayload, who: MemberWho): Promise<boolean> => (await rankOf(p, who)).admin;
 
 /**
- * Whether orgo-web's list says `who` is an Admin of workspace `wsId` now (with this Bops' own key, kept ADMINS_MS), never
- * when it can't be asked (no key, no workspace in Orgo, no answer). Also how a member's thread is briefed (sessions.ts
- * memberNote): a role is never kept on a thread, so it's read where the thread is told who asked.
+ * Whether orgo-web's list says `who` is an Admin of workspace `wsId` now, and a co-owner (with this Bops' own key, kept
+ * ADMINS_MS), never when it can't be asked (no key, no workspace in Orgo, no answer). Also how a member's thread is briefed
+ * (sessions.ts memberNote): a role is never kept on a thread, so it's read where the thread is told who asked.
  */
-export async function adminNow(wsId: string, who: Pick<MemberWho, "userId" | "email">, projectId?: string): Promise<boolean> {
+export async function rankNow(wsId: string, who: Pick<MemberWho, "userId" | "email">, projectId?: string): Promise<Rank> {
   const project = getState().workspaces?.find((w) => w.id === wsId)?.orgoProjectId ?? projectId;
-  if (typeof project !== "string" || !project) return false;
+  if (typeof project !== "string" || !project) return NO_RANK;
   let got = admins.get(project);
   if (!got || Date.now() - got.at > ADMINS_MS) {
     const key = await keyOf().catch(() => null);
     const r = key ? await listMembers(key, project).catch(() => null) : null;
-    if (r?.status !== 200 || !Array.isArray(r.json.members)) return false;
+    if (r?.status !== 200 || !Array.isArray(r.json.members)) return NO_RANK;
     const keys = new Set<string>();
+    const coOwners = new Set<string>();
     for (const m of r.json.members as OrgoMember[])
-      if (m && typeof m === "object" && m.role === "admin") for (const k of [accessKey({ email: typeof m.email === "string" ? m.email : null }), typeof m.id === "string" ? `user:${m.id}` : null]) if (k) keys.add(k);
-    admins.set(project, (got = { at: Date.now(), keys }));
+      if (m && typeof m === "object" && m.role === "admin")
+        for (const k of [accessKey({ email: typeof m.email === "string" ? m.email : null }), typeof m.id === "string" ? `user:${m.id}` : null]) {
+          if (k) keys.add(k);
+          if (k && adminAsOwner(m.role, m.coOwner, m.bopsKeys)) coOwners.add(k);
+        }
+    admins.set(project, (got = { at: Date.now(), keys, coOwners }));
   }
-  return [accessKey({ email: who.email }), `user:${who.userId}`].some((k) => !!k && got.keys.has(k));
+  const named = [accessKey({ email: who.email }), `user:${who.userId}`].filter((k): k is string => !!k);
+  return { admin: named.some((k) => got.keys.has(k)), coOwner: named.some((k) => got.coOwners.has(k)) };
 }
+/** Whether orgo-web's list says `who` is an Admin of workspace `wsId` now (rankNow). */
+export const adminNow = async (wsId: string, who: Pick<MemberWho, "userId" | "email">, projectId?: string): Promise<boolean> => (await rankNow(wsId, who, projectId)).admin;
 
 /** What the member may do here: everything for an Admin (adminOf), else their entry, when it's for their membership now (null: it isn't). */
 function accessFor(p: MemberActPayload, who: MemberWho, admin: boolean): MemberAccess | null {
@@ -203,7 +222,8 @@ function accessFor(p: MemberActPayload, who: MemberWho, admin: boolean): MemberA
 }
 
 /** Why it's not done, or null when it may be: worked out from this state, as Bops Cloud did from its copy. */
-function refused(p: MemberActPayload, act: MemberAct, who: MemberWho, admin = false): string | null {
+function refused(p: MemberActPayload, act: MemberAct, who: MemberWho, rank: Rank = NO_RANK): string | null {
+  const { admin, coOwner } = rank;
   // A message Bops Cloud wrote already waits longer for this Mac: the chat says the bot answers once it opens. So does an
   // answer: its run waits for it as long as the ask does (an Admin's that old goes by orgo-web's list now: adminOf).
   if (!Number.isFinite(p.at) || Date.now() - p.at > (p.stored || act.act === "answer" ? STORED_ACT_MS : MEMBER_ACT_MS)) return "too late";
@@ -239,10 +259,12 @@ function refused(p: MemberActPayload, act: MemberAct, who: MemberWho, admin = fa
     if (isRemoveAct(act) && !admin && access.can?.removeApps !== true) return "not allowed, remove";
     if (act.act === "remove" && act.repo && !admin) return "not an Admin, code";
     if (act.act === "removeSite" && act.site === act.app) return "no such app";
+    // What only the owner does to an app, and a co-owner (by orgo-web's word: rankOf).
+    if (isCoOwnerAppAct(act) && !coOwner) return "not a co-owner";
     return null;
   }
   // A change as the owner's window makes it (change-acts.ts): the power it needs, this workspace's bots and apps alone.
-  if (act.act === "change") return changeRefused(ws.id, act, admin ? "admin" : "member", access);
+  if (act.act === "change") return changeRefused(ws.id, act, admin ? "admin" : "member", access, coOwner);
   // Compact: a chat's as saying something there, a thread's as replying in it.
   const as: MemberAct = act.act === "compact" ? ("chatId" in act ? { act: "chat", chatId: act.chatId, text: "" } : { act: "reply", sessionId: act.sessionId, text: "" }) : act;
   switch (as.act) {
@@ -314,8 +336,9 @@ export async function memberEvent(p: MemberActPayload, eventId: string): Promise
   // The same act on an app again (an ack that was lost): done, or refused, once; or still being done.
   const doing = isAppAct(act) ? `${p.wsId}\n${act.app}\n${p.key}` : "";
   if (isAppAct(act) && (going.has(doing) || actKept(p.wsId, act.app, p.key, act.act) || removedKept(p.wsId, p.key))) return;
-  const admin = await adminOf(p, who);
-  const why = refused(p, act, who, admin);
+  const rank = await rankOf(p, who);
+  const { admin } = rank;
+  const why = refused(p, act, who, rank);
   if (why && isAppAct(act) && why !== "too late" && why !== "no such workspace" && why !== "no such app") {
     // Said where they'll see it: on the app, as refused.
     noteMemberAct(p.wsId, act.app, keptAct(p, act, who, false, REFUSED[why] ?? "That didn't go."));
@@ -335,7 +358,7 @@ export async function memberEvent(p: MemberActPayload, eventId: string): Promise
   switch (act.act) {
     case "chat": {
       // Written by Bops Cloud already (a workspace whose chat goes through it, a bot on this Mac): answered, never added.
-      if (p.stored && typeof p.messageId === "string") return void answerStored(p, who, act.chatId, p.messageId, said, eventId, admin).catch(warn);
+      if (p.stored && typeof p.messageId === "string") return void answerStored(p, who, act.chatId, p.messageId, said, eventId, rank).catch(warn);
       // The same act again (an ack that was lost): their words are there already.
       if (getState().messages.some((m) => m.chatId === act.chatId && m.member?.ref === p.key)) return;
       // Switched to Bops Cloud since it was queued: only Bops Cloud stamps a member's words there now (it would refuse this
@@ -361,7 +384,7 @@ export async function memberEvent(p: MemberActPayload, eventId: string): Promise
       }
       // An Admin's turn goes by the role (chat.ts TurnOptions.member), never kept on their message. Their files are on the
       // bot's computer already: kept on the message, and the bot told where in their name (lib/added-files.ts filesNote).
-      void handleMessage(act.chatId, act.text, act.replyTo, undefined, undefined, undefined, undefined, undefined, undefined, turnOf(said, admin), undefined, undefined, undefined, files).catch(warn);
+      void handleMessage(act.chatId, act.text, act.replyTo, undefined, undefined, undefined, undefined, undefined, undefined, turnOf(said, rank), undefined, undefined, undefined, files).catch(warn);
       return;
     }
     case "reply": {
@@ -492,17 +515,18 @@ const inChat = new Map<string, Promise<void>>();
  * Bops Cloud): read until it's here, then answered as theirs (chat.ts answerMessage), once, one at a time per chat.
  * Checked again here: Bops Cloud took it up to a day ago, and the owner may have changed who may since.
  */
-function answerStored(p: MemberActPayload, who: MemberWho, chatId: string, messageId: string, said: NonNullable<Message["member"]>, eventId: string, admin = false): Promise<void> {
+function answerStored(p: MemberActPayload, who: MemberWho, chatId: string, messageId: string, said: NonNullable<Message["member"]>, eventId: string, rank: Rank = NO_RANK): Promise<void> {
   if (answered.has(messageId)) return Promise.resolve();
   answered.add(messageId);
-  const run = (inChat.get(chatId) ?? Promise.resolve()).then(() => answerOne(p, who, chatId, messageId, said, eventId, admin));
+  const run = (inChat.get(chatId) ?? Promise.resolve()).then(() => answerOne(p, who, chatId, messageId, said, eventId, rank));
   const settled = run.catch(() => {});
   inChat.set(chatId, settled);
   void settled.then(() => inChat.get(chatId) === settled && inChat.delete(chatId));
   return run;
 }
 
-async function answerOne(p: MemberActPayload, who: MemberWho, chatId: string, messageId: string, said: NonNullable<Message["member"]>, eventId: string, admin = false) {
+async function answerOne(p: MemberActPayload, who: MemberWho, chatId: string, messageId: string, said: NonNullable<Message["member"]>, eventId: string, rank: Rank = NO_RANK) {
+  const { admin } = rank;
   const access = accessFor(p, who, admin);
   const c = chat(chatId);
   if (!c || !access || !writesChat(access, c.botIds)) return void console.warn(`[members] event ${eventId}: not done (not at Write now)`);
@@ -512,7 +536,7 @@ async function answerOne(p: MemberActPayload, who: MemberWho, chatId: string, me
   // A bot of this chat said something after it: answered already (this Mac before a restart).
   const at = getState().messages.find((m) => m.id === messageId)!.at;
   if (getState().messages.some((m) => m.chatId === chatId && m.role === "bot" && m.at > at)) return;
-  await answerMessage(chatId, messageId, turnOf(said, admin));
+  await answerMessage(chatId, messageId, turnOf(said, rank));
 }
 
 /**
@@ -542,6 +566,7 @@ const REFUSED: Record<string, string> = {
   "more than one site": "It runs more than one site, and one GitHub folder is one app.",
   "not allowed, remove": REMOVE_APPS_LINE,
   "not an Admin, code": "Only the owner or an Admin can delete its code.",
+  "not a co-owner": OWNER_HERE_LINE,
 };
 
 /** Whether a member's act with this key removed an app already (Workspace.appsRemoved): the same act again is done once. */
@@ -559,6 +584,7 @@ const keptAct = (p: MemberActPayload, act: MemberAppAct, who: MemberWho, ok: boo
   ...(act.act === "domain" && "zone" in act ? { domain: act.subdomain ? `${act.subdomain}.${act.zone}` : act.zone } : {}),
   ...(act.act === "removeLeftOver" ? { leftOver: act.leftOver } : {}),
   ...(isPublish(act) ? { env: "prod" as const } : {}),
+  ...("to" in act ? { to: act.to } : {}),
   ok,
   ...(said ? { said } : {}),
   at: Date.now(),
@@ -610,6 +636,12 @@ async function appEvent(p: MemberActPayload, act: MemberAppAct, who: MemberWho, 
       if (!id) throw new Error(`${act.leftOver} isn't left over on its computer any more.`);
       await h.removeLeftOver(p.wsId, act.app, id);
     } else if (act.act === "deleteCode") throw new Error("Bops Cloud deletes an app's code.");
+    // A co-owner's, as the owner's own page does each: its people at Write see a new password now (seeApps below).
+    else if (act.act === "password") {
+      await h.setPreviewPassword(p.wsId, act.app, act.to, act.site, sameState());
+      said = h.passwordSaid(act.site ? `${act.site} of ${act.app}` : act.app, act.to);
+    } else if (act.act === "restore") ({ said } = await h.restoreApp(p.wsId, act.app, act.to, h.personAuthor(who.name)));
+    else if (act.act === "reapply") await h.reapplyApp(p.wsId, act.app, act.site ? { site: act.site } : {});
     else {
       const got = await h.connectDomain(p.wsId, act.app, { zone: act.zone, ...(act.subdomain ? { subdomain: act.subdomain } : {}) }, act.site);
       domain = got.domain?.domain;
@@ -620,8 +652,8 @@ async function appEvent(p: MemberActPayload, act: MemberAppAct, who: MemberWho, 
     said = plain(e);
     console.warn(`[members] event ${eventId}: ${said}`);
   }
-  // (A GitHub act or a remove says how it went either way; the rest say only why not.)
-  const kept = keptAct(p, act, who, ok && (isGithubAct(act) || isRemoveAct(act) || !said), said);
+  // (A GitHub act, a remove or a co-owner's says how it went either way; the rest say only why not.)
+  const kept = keptAct(p, act, who, ok && (isGithubAct(act) || isRemoveAct(act) || isCoOwnerAppAct(act) || !said), said);
   noteMemberAct(p.wsId, act.app, domain ? { ...kept, domain } : kept);
   void seeApps(p.wsId).catch(() => {});
 }

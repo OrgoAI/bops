@@ -501,6 +501,26 @@ await test("keys and run tokens are taken out of anything read back from a compu
 
 /* ---------------- The window ---------------- */
 
+// (Before the owner's section below: a co-owner of a shared workspace, whom the owner made the same as themself.)
+await test("a co-owner sees the AI section with the Bops agent's model and Thinking to pick, never its plans or accounts; a plain Admin reads it only", () => {
+  const st = S.getState();
+  const as = (shared, editing) => renderToStaticMarkup(h(BotAiSection, { state: { ...st, shared: { ownerName: "Maya", role: "admin", adminActs: true, ...shared } }, bot: bot("boppy"), ...(editing ? { editing } : {}) }));
+  const bops = A.aiOf(bot("boppy"), st).agents.find((x) => x.kind === "bops").id;
+  const thinking = (html) => [...html.matchAll(/<button[^>]*>(auto|low|medium|high)<\/button>/g)].map((m) => / disabled=""/.test(m[0]));
+  const model = (html) => / disabled=""/.test(html.slice(html.indexOf(">Model<")).match(/<(?:button|select)[^>]*>/)[0]);
+  const plain = as({}, bops);
+  assert.match(text(plain), /Only Maya changes Boppy's AI\./);
+  assert.deepEqual([thinking(plain), model(plain)], [[true, true, true, true], true]);
+  const co = as({ coOwner: true }, bops);
+  assert.match(text(co), /You can change its model and thinking\. Its plans, keys and accounts are Maya's\./);
+  assert.deepEqual([thinking(co), model(co)], [[false, false, false, false], false]);
+  assert.ok(!/\+ Add|Make default|Remove/.test(text(co)), text(co));
+  // Another agent's model runs on the owner's plan or key: theirs.
+  assert.equal(model(as({ coOwner: true }, codexAgent)), true);
+  // Never a Member's, whatever is said of them.
+  assert.deepEqual(thinking(as({ role: "member", coOwner: true })), [true, true, true, true]);
+});
+
 await test("the AI section: its agents as tiles with the Default marked, agy Soon, Thinking, threads now with their agent, calls, and what stays on credit", () => {
   const st = S.getState();
   S.update((s) => {

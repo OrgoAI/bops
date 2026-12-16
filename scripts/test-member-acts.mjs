@@ -21,13 +21,13 @@ const root = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 
 const forward = (mod, names) => names.map((n) => `export const ${n} = (...a) => globalThis.__fake[${JSON.stringify(mod)}].${n}(...a);`).join("\n");
 const FAKES = {
-  store: forward("store", ["bot", "chat", "getState", "ownerName", "session", "addMessage", "pullState", "update", "stateReady"]),
+  store: forward("store", ["bot", "chat", "getState", "ownerName", "session", "addMessage", "pullState", "update", "stateReady", "sameState"]),
   chat: forward("chat", ["handleMessage", "answerMessage"]),
   sessions: forward("sessions", ["replyToSession", "stopSession", "dismissWaiting", "compactThread", "setWhere"]),
   "chat-summary": forward("chat-summary", ["compactChat"]),
   permission: forward("permission", ["replyToAsk"]),
   persist: forward("persist", ["onRunner"]),
-  "hosted-apps": forward("hosted-apps", ["deployApp", "promoteApp", "rollbackApp", "changeSettings", "connectDomain", "buyDomain", "changeEnv", "removeApp", "removeSite", "removeLeftOver", "listApps", "addSite", "setAutoRenew", "askDeployAgain", "linkGithubMirror", "pullGithubMirror", "personAuthor"]),
+  "hosted-apps": forward("hosted-apps", ["deployApp", "promoteApp", "rollbackApp", "changeSettings", "connectDomain", "buyDomain", "changeEnv", "removeApp", "removeSite", "removeLeftOver", "listApps", "addSite", "setAutoRenew", "askDeployAgain", "linkGithubMirror", "pullGithubMirror", "personAuthor", "setPreviewPassword", "passwordSaid", "restoreApp", "reapplyApp"]),
   "apps-for-members": forward("apps-for-members", ["noteMemberAct", "noteRemoval", "actKept", "seeApps"]),
   keys: forward("keys", ["keyName", "keyProvider", "listKeys", "keysOf", "keysProject", "grantKey"]),
 };
@@ -49,6 +49,9 @@ registerHooks({
     // The owner's routes a change goes through (lib/server/change-acts.ts): fakes that say what they were asked.
     const route = url.match(/\/app\/api\/(workspaces|bots)\/route\.ts$/)?.[1];
     if (route) return { format: "module", shortCircuit: true, source: `export const PATCH = (...a) => globalThis.__fake.routes.${route}(...a);` };
+    // A co-owner's: which AI a bot uses, and a chat's messages deleted.
+    if (/\/app\/api\/bots\/ai\/route\.ts$/.test(url)) return { format: "module", shortCircuit: true, source: "export const POST = (...a) => globalThis.__fake.routes.ai(...a);" };
+    if (/\/app\/api\/chats\/(\[|%5B)chatId(\]|%5D)\/messages\/route\.ts$/.test(url)) return { format: "module", shortCircuit: true, source: "export const DELETE = (...a) => globalThis.__fake.routes.messages(...a);" };
     const name = url.match(/\/lib\/server\/([a-z-]+)\.ts$/)?.[1];
     if (!name || !FAKES[name]) return next(url, context);
     return { format: "module", shortCircuit: true, source: fill(name, url, FAKES[name]) };
@@ -126,6 +129,7 @@ globalThis.__fake = {
     ownerName: () => "Alex",
     getState: () => state,
     stateReady: () => true,
+    sameState: () => () => true,
     bot: (id) => state.bots.find((b) => b.id === id),
     chat: (id) => state.chats.find((c) => c.id === id),
     session: (id) => state.sessions.find((s) => s.id === id),
@@ -241,10 +245,22 @@ Object.assign(hosted, {
     return { app: {}, said: "Brought 1 change from GitHub into Ingot. Deploy the newest to the preview to see them there." };
   },
   personAuthor: (name) => `bops; ${name}`,
+  // A co-owner's: the Preview's password, the whole app put back, what Published serves built again.
+  ...Object.fromEntries(
+    ["setPreviewPassword", "restoreApp", "reapplyApp"].map((n) => [
+      n,
+      async (...a) => {
+        did.push([n, ...a.slice(0, 4)]);
+        if (appFails) throw new Error(appFails);
+        return n === "restoreApp" ? { said: "Put shop back as it was." } : {};
+      },
+    ]),
+  ),
+  passwordSaid: (site, to) => `${site}: ${to}`,
   // The owner's page's list: shop's left overs on its computer, by name and id.
   listApps: async (wsId) => (did.push(["listApps", wsId]), { enabled: true, apps: [{ name: "shop", leftOver: [{ id: "proj_old_1", name: "shop-old", port: 4000, url: null }] }] }),
 });
-const { memberEvent, resetAdmins } = await import(`${root}/lib/server/member-acts.ts`);
+const { memberEvent, rankNow, resetAdmins } = await import(`${root}/lib/server/member-acts.ts`);
 // `computer`: Bops Cloud vouched for their Use its computer (as orgo-web keeps it), unless `computer: false`.
 const event = (act, o = {}) => ({
   projectId: "proj_acme",
@@ -256,6 +272,7 @@ const event = (act, o = {}) => ({
   act,
   ...(o.computer === false ? {} : { computer: true }),
   ...(o.role ? { role: o.role } : {}),
+  ...(o.coOwner ? { coOwner: true } : {}),
   ...(o.stored ? { stored: true, messageId: o.messageId } : {}),
   ...(o.keys ? { keys: true } : {}),
 });
@@ -1034,6 +1051,12 @@ globalThis.__fake.routes = Object.fromEntries(
     },
   ]),
 );
+/** A co-owner's routes: which AI a bot uses, and a chat's messages deleted (its chat from the path). */
+for (const r of ["ai", "messages"])
+  globalThis.__fake.routes[r] = async (request, ctx) => {
+    routed.push({ route: r, method: request.method, body: await request.json(), ...(r === "messages" ? { chat: (await ctx.params).chatId } : {}), window: request.headers.get("x-bops-window") });
+    return routeAnswer();
+  };
 const { groupKeyOf, roomKeyOf } = await import(pathToFileURL(`${root}/cloud/group-key.ts`).href);
 const change = (body, path = "/api/workspaces") => ({ act: "change", method: "PATCH", path, body });
 /** Every pending change this Mac started (doChange runs on its own): waited for. */
@@ -1193,6 +1216,119 @@ await check("The owner's own press on an app a teammate's change to is still goi
   assert.equal((await save("preview")).status, 200, "once it's done");
   assert.equal(saves.length, 2);
   hosted.changeEnv = changeEnv;
+});
+
+/* ---------------- A co-owner: an Admin the owner made the same as themself in this one workspace ---------------- */
+
+const CO = { member: ADA, role: "admin", coOwner: true };
+const OWNERS_LINE = "Only the owner, or an Admin with an Orgo account, can do this.";
+
+await check("a co-owner's Preview password, whole app put back and variables used now are done as the owner's page does them, kept as theirs; a plain Admin's, a Member's and a co-owner said of a Member are refused in words", async () => {
+  const acts = [
+    [{ act: "password", app: "shop", to: "new" }, ["setPreviewPassword", "ws_acme", "shop", "new", undefined]],
+    [{ act: "password", app: "shop", site: "admin", to: "off" }, ["setPreviewPassword", "ws_acme", "shop", "off", "admin"]],
+    [{ act: "restore", app: "shop", to: "abc123def" }, ["restoreApp", "ws_acme", "shop", "abc123def", "bops; Ada"]],
+    [{ act: "reapply", app: "shop", site: "admin" }, ["reapplyApp", "ws_acme", "shop", { site: "admin" }]],
+  ];
+  fresh({ ownerEmail: "owner@orgo.ai" });
+  kept.length = 0;
+  for (const [i, [act]] of acts.entries()) await memberEvent(event(act, { ...CO, key: `key_co_app_${i}` }), `e_co${i}`);
+  await settleApps();
+  assert.deepEqual(did.filter((d) => d[0] !== "seeApps"), acts.map(([, d]) => d));
+  assert.deepEqual(kept.map((k) => [k[2].act, k[2].ok, k[2].name, k[2].said, k[2].to]), [
+    ["password", true, "Ada", "shop: new", "new"],
+    ["password", true, "Ada", "admin of shop: off", "off"],
+    ["restore", true, "Ada", "Put shop back as it was.", "abc123def"],
+    ["reapply", true, "Ada", undefined, undefined],
+  ]);
+  // The same key again: done once.
+  await memberEvent(event(acts[2][0], { ...CO, key: "key_co_app_2" }), "e_co2b");
+  await settleApps();
+  assert.equal(did.filter((d) => d[0] === "restoreApp").length, 1);
+  for (const [who, o] of [["a plain Admin", { member: ADA, role: "admin" }], ["a Member", { member: TOM }], ["a Member said to be one", { member: TOM, coOwner: true }]]) {
+    fresh({ ownerEmail: "owner@orgo.ai", tomCan: { removeApps: true, appSecrets: true } });
+    kept.length = 0;
+    for (const [i, [act]] of acts.entries()) await memberEvent(event(act, { ...o, key: `key_co_no_${i}` }), `e_cono${i}`);
+    await settleApps();
+    assert.deepEqual(did.filter((d) => d[0] !== "seeApps"), [], who);
+    assert.deepEqual(kept.map((k) => [k[2].ok, k[2].said]), acts.map(() => [false, OWNERS_LINE]), who);
+  }
+  // A password itself is never an act.
+  fresh({ ownerEmail: "owner@orgo.ai" });
+  await memberEvent(event({ act: "password", app: "shop", to: "hunter22" }, { ...CO, key: "key_co_pw_x" }), "e_copw");
+  await settleApps();
+  assert.deepEqual(did, []);
+});
+
+await check("a co-owner's change of a bot's model and deleted messages go through the owner's own routes; a plain Admin's are refused as ever, and nobody's reach another workspace or delete it", async () => {
+  fresh();
+  routed.length = 0;
+  routeAnswer = () => Response.json({ deleted: 2, ok: true });
+  process.env.BOPS_UI_TOKEN = "tok_window";
+  const ai = { act: "change", method: "POST", path: "/api/bots/ai", body: { botId: "max", op: "update", agentId: "bops", model: "gpt-6-astra" } };
+  const del = (chat, body = { ids: ["m1", "m2"] }) => ({ act: "change", method: "DELETE", path: `/api/chats/${encodeURIComponent(chat)}/messages`, body });
+  for (const [i, a] of [ai, del("bot:max")].entries()) await memberEvent(event(a, { member: ADA, role: "admin", key: `key_co_chg_n${i}` }), `e_cochgn${i}`);
+  await settled();
+  assert.deepEqual(routed, [], "a plain Admin: never");
+  for (const i of [0, 1]) assert.deepEqual([doneOf(`key_co_chg_n${i}`).ok, doneOf(`key_co_chg_n${i}`).error], [false, "Only the owner can change this."]);
+  await memberEvent(event(ai, { ...CO, key: "key_co_chg_1" }), "e_cochg1");
+  await memberEvent(event(del("bot:max"), { ...CO, key: "key_co_chg_2" }), "e_cochg2");
+  await settled();
+  assert.deepEqual(routed, [
+    { route: "ai", method: "POST", body: { botId: "max", op: "update", agentId: "bops", model: "gpt-6-astra" }, window: "tok_window" },
+    { route: "messages", method: "DELETE", body: { ids: ["m1", "m2"] }, chat: "bot:max", window: "tok_window" },
+  ]);
+  assert.ok(doneOf("key_co_chg_1").ok && doneOf("key_co_chg_2").ok);
+  assert.ok(state.messages.some((m) => m.chatId === "bot:max" && m.text === "Ada changed which AI Max uses"));
+  assert.ok(state.messages.some((m) => m.chatId === "bot:max" && m.text === "Ada deleted 2 messages here"));
+  // The owner's other workspace's bot and chat, the owner's AI plans, and the workspace itself.
+  for (const [i, a] of [
+    { ...ai, body: { ...ai.body, botId: "boppy" } },
+    { ...ai, body: { ...ai.body, pays: "plan" } },
+    del("bot:boppy", { all: true }),
+    { act: "change", method: "DELETE", path: "/api/workspaces", body: { id: "@ws" } },
+  ].entries()) {
+    await memberEvent(event(a, { ...CO, key: `key_co_chg_x${i}` }), `e_cochgx${i}`);
+    await settled();
+    assert.equal(doneOf(`key_co_chg_x${i}`)?.ok ?? false, false, JSON.stringify(a));
+  }
+  assert.equal(routed.length, 2);
+  delete process.env.BOPS_UI_TOKEN;
+});
+
+await check("a co-owner's message runs as a co-owner's turn; a stored one hours ago only while orgo-web's list still says they're one", async () => {
+  fresh();
+  await memberEvent(event({ act: "chat", chatId: "bot:ivy", text: "Pay the invoice" }, { ...CO, key: "key_co_chat1" }), "e_cochat1");
+  assert.deepEqual(did[0][4], { ...ADA, ref: "key_co_chat1", role: "admin", coOwner: true });
+  const hoursAgo = Date.now() - 3 * 3_600_000;
+  for (const [i, [row, turn]] of [
+    [{ coOwner: true }, { role: "admin", coOwner: true }],
+    [{}, { role: "admin" }],
+  ].entries()) {
+    fresh();
+    state.messages.push({ id: `msg_co_${i}`, chatId: "bot:ivy", role: "user", text: "Later", at: hoursAgo });
+    resetAdmins({ key: async () => "owner-key", list: async () => ({ status: 200, json: { members: [{ id: "user_ada", email: "ada@example.com", role: "admin", ...row }] } }) });
+    await memberEvent(event({ act: "chat", chatId: "bot:ivy", text: "Later" }, { ...CO, key: `key_co_st_${i}`, at: hoursAgo, stored: true, messageId: `msg_co_${i}` }), `e_cost${i}`);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(did[0]?.[3], { ...ADA, ref: `key_co_st_${i}`, ...turn });
+  }
+  // orgo-web's word on who's one now, for how their threads are briefed: never a Member, whatever the row says.
+  resetAdmins({ key: async () => "owner-key", list: async () => ({ status: 200, json: { members: [{ id: "user_ada", email: "ada@example.com", role: "admin", coOwner: true }, { id: "user_tom", email: "tom@orgo.ai", role: "member", coOwner: true }] } }) });
+  assert.deepEqual(await rankNow("ws_acme", ADA, "proj_acme"), { admin: true, coOwner: true });
+  assert.deepEqual(await rankNow("ws_acme", TOM, "proj_acme"), { admin: false, coOwner: false });
+  // Every Admin with an account (its list says Keys), never a share link's guest, and never a Member with Keys.
+  for (const [row, rank] of [
+    [{ role: "admin", bopsKeys: true }, { admin: true, coOwner: true }],
+    [{ role: "admin", bopsKeys: false }, { admin: true, coOwner: false }],
+    [{ role: "admin" }, { admin: true, coOwner: false }],
+    [{ role: "member", bopsKeys: true }, { admin: false, coOwner: false }],
+  ]) {
+    resetAdmins({ key: async () => "owner-key", list: async () => ({ status: 200, json: { members: [{ id: "user_ada", email: "ada@example.com", ...row }] } }) });
+    assert.deepEqual(await rankNow("ws_acme", ADA, "proj_acme"), rank, JSON.stringify(row));
+  }
+  resetAdmins({ key: async () => "owner-key", list: async () => null });
+  assert.deepEqual(await rankNow("ws_acme", ADA, "proj_acme"), { admin: false, coOwner: false }, "orgo-web can't be asked: neither");
+  resetAdmins();
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
