@@ -1,0 +1,3 @@
+- Admins can do everything except delete or hand over the workspace.
+- Admins can approve payments, change Preview passwords and restore an app.
+- Deleting messages only ever touches the workspace they're in.
