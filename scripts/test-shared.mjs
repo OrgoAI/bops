@@ -2538,6 +2538,48 @@ await check("the owner's app work: an app thread's ask or question is answered o
     assert.ok(!/owner[^"`\n]*(Bops|Mac) (to open|didn't open in time|is closed)/.test(readFileSync(`${root}/components/app/${f}`, "utf8")), `${f}: a line waiting for a Mac says "owner"`);
 });
 
+/* ---------------- A co-owner: an Admin the owner made the same as themself here ---------------- */
+
+await check("a co-owner's window: said plainly, a payment theirs to answer, and what stays the owner's own still refused; a plain Admin's and one waiting for the owner's Bops as before", async () => {
+  const L = await import(`${root}/lib/shared.ts`);
+  const t = { id: "t-pay", botId: "boppy", waitingOnYou: true, blocker: "payment" };
+  const st = (shared) => ({ shared: { projectId: "p", name: "W", owner: "", wsId: WS, levels: { boppy: "write" }, computer: true, screens: ["boppy"], adminActs: true, ...shared }, sessions: [t], bots: [{ id: "boppy" }] });
+  const co = st({ role: "admin", coOwner: true });
+  const admin = st({ role: "admin" });
+  assert.deepEqual([L.coOwnerHere(co), L.coOwnerHere(admin), L.coOwnerHere(st({ role: "member", coOwner: true })), L.coOwnerHere({ bots: [], sessions: [] })], [true, false, false, false]);
+  assert.equal(L.roleHere("admin"), "You're an Admin here");
+  assert.deepEqual([L.threadAnswerer(co, t, "question"), L.threadAnswerer(admin, t, "question")], ["you", L.OWNER_PAY_LINE]);
+  assert.deepEqual([L.screenAskMine(co, "boppy", "payment"), L.screenAskMine(admin, "boppy", "payment")], [true, false]);
+  // The owner's phone and a bot's AI sign in stay theirs.
+  const other = { ...t, blocker: undefined };
+  assert.equal(L.threadAnswerer(co, other, "elsewhere"), L.OWNER_PHONE_LINE);
+  assert.equal(L.threadAnswerer(co, other, "brain"), L.OWNER_ONLY_LINE);
+  // What Bops Cloud said reaches the window only as it says it, and only for an Admin.
+  const c = cloudState("running");
+  const view = (role, coOwner) => viewState(own(), { ...listed, role, wsId: WS }, { ...c, state: { ...c.state, adminActs: true, ...(coOwner ? { coOwner: true } : {}) } }, {});
+  assert.deepEqual([view("admin", true).shared.coOwner, view("admin", false).shared.coOwner], [true, undefined]);
+  assert.equal(L.coOwnerHere(view("member", true)), false);
+});
+
+await check("a co-owner's act on an app is refused here first for anyone else, as Bops Cloud refuses it", async () => {
+  const { OWNER_HERE_LINE } = await import(`${root}/lib/member-access.ts`);
+  const c = cloudState("running");
+  const open = async (role, state) => {
+    const copy = new SharedCopy(fakeRead({ status: 200, body: { ...c, role, state: { ...c.state, apps: { level: "write", at: 1, list: [{ name: "site" }] }, ...state } } }).read);
+    await copy.open({ ...listed, role });
+    return copy;
+  };
+  const acts = [{ act: "password", app: "site", to: "new" }, { act: "restore", app: "site", to: "abc123" }, { act: "reapply", app: "site" }];
+  for (const [role, state] of [["admin", { adminActs: true }], ["member", { coOwner: true }]]) {
+    const copy = await open(role, state);
+    for (const a of acts) assert.deepEqual(copy.refusal(a), { status: 403, error: OWNER_HERE_LINE, code: "member_owner_only" }, `${role} ${a.act}`);
+    assert.equal(copy.refusal({ act: "deploy", app: "site" }), null, "a deploy as before");
+  }
+  const co = await open("admin", { adminActs: true, coOwner: true });
+  for (const a of acts) assert.equal(co.refusal(a), null, a.act);
+  assert.equal(co.refusal({ ...acts[0], app: "other" }).status, 404);
+});
+
 /* ---------------- Keys: a shared workspace's keys, for someone with Keys there ---------------- */
 
 /** A copy of the owner's workspace as Bops Cloud shows it to `role`, with (`keys`) or without Keys there. */

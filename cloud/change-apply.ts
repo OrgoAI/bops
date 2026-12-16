@@ -1,10 +1,11 @@
 import { cleanChain } from "./chain.ts";
-import { checkChange, type ChangeCall } from "./change-routes.ts";
+import { checkChange, ONLY_OWNER, type ChangeCall } from "./change-routes.ts";
 import { workBotOf } from "./computer-scope.ts";
 import { groupKeyOf } from "./group-key.ts";
 import { HttpError } from "./http.ts";
 import { withMailRule, type MailRule, type PermissionRule } from "./permission-rules.ts";
 import { CLOUD_NOT_YET } from "./protocol.ts";
+import { chatWsOf } from "./ws-slice.ts";
 
 /**
  * A "change" act (cloud/change-routes.ts) done by Bops Cloud itself in a workspace where everything goes through the cloud
@@ -14,6 +15,9 @@ import { CLOUD_NOT_YET } from "./protocol.ts";
  * another service itself, before or after (the workspace's name on orgo-web, where its chat is answered: turns.ts
  * setRouting). Kept on the workspace by its key (Workspace.changesDone: the same act again changes nothing) and said in
  * the owner's chat as theirs, as the Mac says it.
+ *
+ * A co-owner's (change-routes.ts ChangePower "owner"): which model a bot's Bops agent thinks with, and deleting a chat's
+ * messages, whose rows members.ts takes out first (state.ts deleteChatMessages) and says here when each was said.
  *
  * What it doesn't do yet, said plainly (409 CLOUD_NOT_YET): a bot's own computer and its email (they cost the owner's plan
  * and delete computers), and which site a bot works on (Workspace.botSites, with the Locals of the app it leaves stopped on
@@ -37,6 +41,8 @@ const wsOfBot = (b: Blob | undefined) => (typeof b?.workspaceId === "string" ? b
 export const CHANGES_KEPT = 20;
 /** As lib/types.ts CALL_VOICES. */
 export const CALL_VOICES = ["cedar", "ash", "echo", "ballad", "verse", "marin", "coral", "shimmer", "sage"] as const;
+/** As lib/agents.ts MODELS of kind "bops": what Bops agent thinks with ("auto": it picks, kept as none). */
+export const BOPS_MODELS = ["auto", "gpt-6.1-sol", "gpt-6-astra"] as const;
 /** As lib/bot-groups.ts MAX_COMPUTER_NAME and cleanComputerName. */
 export const MAX_COMPUTER_NAME = 40;
 export const cleanComputerName = (s: unknown): string =>
@@ -63,6 +69,7 @@ export const MAIN_NOT_FROM_CLOUD = "The main workspace can't be renamed from the
 /** The hint under a disabled "Your Mac" in a bot's settings: refused for a change act too. */
 export const NO_MAC_HERE = "This workspace runs in the cloud, so its bots work on their own computers.";
 export const SITE_NOT_FROM_CLOUD = "Which site a bot works on can't be changed from the cloud yet.";
+export const AI_NOT_FROM_CLOUD = "Only Bops agent's model can be changed from the cloud yet.";
 
 /** Whether a body sends field `k` (as change-routes.ts reads it). */
 const has = (b: Blob, k: string) => Object.hasOwn(b, k) && b[k] !== undefined;
@@ -159,6 +166,41 @@ function changeBot(blob: Blob, botId: string, body: Blob): Blob {
   return out;
 }
 
+/** Which model a bot's Bops agent thinks with (lib/server/bot-ai.ts setBotAi "update" of it), on a copy of the blob; kept as lib/agents.ts cleanAi keeps a profile: none when it's just Bops agent picking. */
+function changeAi(blob: Blob, botId: string, body: Blob): Blob {
+  if (body.op !== "update" || body.agentId !== "bops") throw new HttpError(409, AI_NOT_FROM_CLOUD, { code: CLOUD_NOT_YET });
+  if (body.model !== null && !(BOPS_MODELS as readonly unknown[]).includes(body.model)) throw new HttpError(400, "Bops agent can't use that model.");
+  const model = body.model === "auto" ? null : (body.model as string | null);
+  const bots = list(blob.bots);
+  const b = bots.find((x) => x.id === botId);
+  if (!b) throw new HttpError(404, "No such bot");
+  const ai = isObject(b.ai) && Array.isArray(b.ai.agents) ? b.ai : undefined;
+  const bops: Blob = { ...(list(ai?.agents).find((x) => x.id === "bops") ?? { id: "bops", kind: "bops", pays: "credit" }) };
+  if (model) bops.model = model;
+  else delete bops.model;
+  const agents = [bops, ...list(ai?.agents).filter((x) => x.id !== "bops")];
+  const def = typeof ai?.default === "string" ? ai.default : "bops";
+  const next: Blob = { ...b };
+  if (agents.length === 1 && !model && def === "bops") delete next.ai;
+  else next.ai = { ...ai, agents, default: def };
+  return { ...blob, bots: bots.map((x) => (x === b ? next : x)) };
+}
+
+/**
+ * Chat `chatId`'s summary once messages said at `gone` were deleted (lib/server/chat-summary.ts refold): one that holds any
+ * loses its words at once, and the bot that answers there next writes it again from what's left (`rebuild`).
+ */
+function refold(blob: Blob, chatId: string, gone: readonly number[]): Blob {
+  return {
+    ...blob,
+    chats: list(blob.chats).map((c) => {
+      const s = c.id === chatId && isObject(c.summary) ? c.summary : undefined;
+      if (!s || !gone.some((at) => at >= (typeof s.since === "number" ? s.since : 0) && at <= Number(s.through ?? 0))) return c;
+      return { ...c, summary: { ...s, text: "", rebuild: true } };
+    }),
+  };
+}
+
 /** A bot's call voice as its workspace keeps it (lib/types.ts settingsOf), or null. */
 const voiceOf = (blob: Blob, b: Blob): unknown => {
   const all = list(blob.workspaces).find((w) => w.id === wsOfBot(b))?.botSettings;
@@ -237,6 +279,12 @@ function nameComputer(blob: Blob, wsId: string, sent: unknown): Blob {
   };
 }
 
+/** The chats of workspace `wsId` (ws-slice.ts chatWsOf). */
+function chatsOfWs(blob: Blob, wsId: string): Set<string> {
+  const wsOf = chatWsOf(new Map(list(blob.bots).map((b) => [b.id, b])));
+  return new Set(list(blob.chats).flatMap((c) => (typeof c.id === "string" && wsOf(c) === wsId ? [c.id] : [])));
+}
+
 /** Workspace `wsId` of a copy of the blob, changed by `f`. */
 const withWorkspace = (blob: Blob, wsId: string, f: (w: Blob) => Blob): Blob => ({ ...blob, workspaces: list(blob.workspaces).map((w) => (w.id === wsId ? f(w) : w)) });
 
@@ -258,17 +306,18 @@ export function renameRefused(blob: Blob, wsId: string, name: string): string | 
 /**
  * Apply a change on the owner's state (`blob`) for workspace `wsId`, as the owner's route does it: the route's own checks
  * (checkChange, against the workspace's bots and apps), then its fields. `renamed`: what orgo-web said of the workspace's
- * new name (asked before). `chat`: where its chat is answered, set by the caller (setRouting) already. Kept by its key in
+ * new name (asked before). `chat`: where its chat is answered, set by the caller (setRouting) already. `gone`: when each
+ * message a delete took out was said (the caller's: state.ts deleteChatMessages). Kept by its key in
  * Workspace.changesDone (the same key again: nothing changes) and said as theirs; with the owner's Mac off (`macOn`
  * false), the line says what follows once it opens (followWords). Returns the state and the note, or null when it was
  * done already; throws why not (HttpError).
  */
-export function applyChange(blob: Blob, wsId: string, call: ChangeCall, who: ChangeWho, key: string, at: number, o: { renamed?: Renamed; chatDone?: boolean; macOn?: boolean } = {}): { blob: Blob; said: Blob | null } | null {
+export function applyChange(blob: Blob, wsId: string, call: ChangeCall, who: ChangeWho, key: string, at: number, o: { renamed?: Renamed; chatDone?: boolean; macOn?: boolean; gone?: readonly number[] } = {}): { blob: Blob; said: Blob | null } | null {
   const ws = list(blob.workspaces).find((w) => w.id === wsId);
   if (!ws) throw new HttpError(404, "No such workspace");
   if (list(ws.changesDone).some((d) => d.key === key)) return null;
   const ids = new Set(list(blob.bots).flatMap((b) => (wsOfBot(b) === wsId && typeof b.id === "string" ? [b.id] : [])));
-  const r = checkChange(call, { bots: ids, apps: new Set(isObject(ws.hostedApps) ? Object.keys(ws.hostedApps) : []) });
+  const r = checkChange(call, { bots: ids, apps: new Set(isObject(ws.hostedApps) ? Object.keys(ws.hostedApps) : []), chats: chatsOfWs(blob, wsId) });
   if ("why" in r) throw new HttpError(403, r.why);
   const body = call.body;
   let out = blob;
@@ -293,18 +342,22 @@ export function applyChange(blob: Blob, wsId: string, call: ChangeCall, who: Cha
       }
     }
   } else if (call.path === "/api/bots" && r.bot) out = changeBot(out, r.bot, body);
-  else throw new HttpError(403, "Only the owner can change this.");
+  else if (call.path === "/api/bots/ai" && r.bot) out = changeAi(out, r.bot, body);
+  else if (r.chat && o.gone) out = refold(out, r.chat, o.gone);
+  else throw new HttpError(403, ONLY_OWNER);
   out = withWorkspace(out, wsId, (w) => ({ ...w, changesDone: [...list(w.changesDone).filter((d) => d.key !== key), { key, by: who.userId, ok: true, at }].slice(-CHANGES_KEPT) }));
   // Said as theirs: in the bot's chat when it's a bot's (by its name now), else the main bot's (change-acts.ts doChange).
   const bots = list(out.bots);
   const b = r.bot ? bots.find((x) => x.id === r.bot) : undefined;
   const chief = bots.find((x) => x.isMain === true && wsOfBot(x) === wsId);
-  const to = b ?? chief;
+  // A chat's messages deleted are said in that chat, once any went.
+  const inChat = r.chat ? list(out.chats).find((c) => c.id === r.chat) : undefined;
+  const to = b ?? (inChat ? (bots.find((x) => Array.isArray(inChat.botIds) && x.id === inChat.botIds[0]) ?? chief) : chief);
   const said =
-    r.route.said && to
+    r.route.said && to && !(r.chat && !o.gone?.length)
       ? {
           id: `msg_change_${who.userId}_${key}`,
-          chatId: `bot:${String(to.id)}`,
+          chatId: r.chat ?? `bot:${String(to.id)}`,
           role: "system",
           botId: to.id,
           text: `${who.name} ${r.route.said(body, { bot: typeof b?.name === "string" ? b.name : undefined, ...(r.app ? { app: r.app } : {}) })}${o.macOn === false && r.bot ? followWords(blob, out, r.bot) : ""}`,

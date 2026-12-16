@@ -90,6 +90,8 @@ const iso = () => new Date((clock += 60_000)).toISOString();
 /* ---------------- The central Ingot, as its Rust server answers ---------------- */
 
 const KEY = "sk_orgo_test_app_restore";
+/** The token the owner's Bops gave c_a for the workspace's repos: what a runner there calls Ingot with. */
+const COMPUTER_TOKEN = `ingot_${"R".repeat(32)}`;
 const PA = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
 const TOKEN_SUM = sha("ingot_test_token\n");
 const alex = { id: "u_alex", email: "alex@orgo.ai", name: "Alex" };
@@ -124,7 +126,7 @@ const same = (a, b) => JSON.stringify(sorted(a).map(({ size, ...x }) => (void si
 function ingotApi(req, url, body) {
   const author = req.headers.get("x-ingot-author");
   ingotFake.calls.push(`${req.method} ${url.pathname}${url.search}`);
-  if (req.headers.get("authorization") !== `Bearer ${KEY}`) return json({ error: "unauthorized", message: "no" }, 401);
+  if (![KEY, COMPUTER_TOKEN].some((k) => req.headers.get("authorization") === `Bearer ${k}`)) return json({ error: "unauthorized", message: "no" }, 401);
   if (url.pathname === `${W}/tokens` && req.method === "GET") return json({ tokens: [{ id: 7, revoked_at: null, expires_at: null }] });
   if (url.pathname === `${W}/repos` && req.method === "GET") return json({ repos: [{ name: "recipe-box", head: head(), updated_at: ingotFake.changesets[0]?.at ?? null }] });
   if (url.pathname === `${W}/repos/recipe-box` && req.method === "GET") return json({ repo: { name: "recipe-box" }, refs: head() ? [{ name: "main", target: head() }] : [] });
@@ -539,6 +541,51 @@ await check("Restore when main moved as it was committed (Ingot's stale): made a
   assert.deepEqual([again.status, again.body.error], [409, "Someone committed to recipe-box twice as it was being restored, so it wasn't. Look at its history, then try again."]);
   assert.equal(ingotFake.changesets.length, n + 2, "only the two others' changes");
   assert.equal(comp.pulls, 0);
+});
+
+await check("A co-owner's restore: from the owner's Mac in their name, and as a job on the app's own computer with that computer's own sign in; the same one commit, and a task at work or a changeset not its own refused", async () => {
+  const { v1, v2 } = history();
+  // The owner's Mac does it for them (member-acts.ts): the commit says who asked.
+  const mac = await H.restoreApp("ws_main", "recipe-box", v1.id, H.personAuthor("Sam"));
+  hear(mac.said);
+  assert.equal(ingotFake.commits[0].author, "bops; Sam");
+  assert.equal(ingotFake.changesets[0].author.name, "Sam via Alex");
+  assert.equal(mac.restored, ingotFake.changesets[0].id);
+  // On its computer's runner (cloud/turns.ts takeAppJob): Ingot with the computer's token, its folder read and pulled there.
+  const RK = await import(`${root}/lib/server/runner-key.ts`);
+  const keys = join(scratch, "co-owner-runner");
+  const tokens = join(scratch, "co-owner-tokens");
+  mkdirSync(keys, { mode: 0o700 });
+  mkdirSync(tokens, { mode: 0o700 });
+  writeFileSync(join(keys, ".orgo-secrets.env"), `export ORGO_API_KEY=${KEY}\n`, { mode: 0o600 });
+  writeFileSync(join(tokens, PA), COMPUTER_TOKEN, { mode: 0o600 });
+  RK.runnerKeyForTests.files([join(keys, ".orgo-secrets.env")]);
+  Auth.orgoAuthForTests.authFile(join(keys, "auth"));
+  Auth.orgoAuthForTests.profile(async () => ({ status: 200, body: { api_key: { scope: "computer", computer_id: "c_a" } } }));
+  Object.assign(process.env, { BOPS_RUNNER: "1", BOPS_RUNNER_COMPUTER: "c_a", BOPS_RUNNER_IDENTITY: "0", BOPS_INGOT_TOKENS: tokens });
+  try {
+    const pulls = comp.pulls;
+    const job = (to) => H.appJob("boppy", { act: "restore", app: "recipe-box", to }, "Sam");
+    const r = await job(v2.id);
+    assert.equal(r.ok, true, r.said);
+    assert.match(hear(r.said), new RegExp(`^Restored recipe-box to ${short(v2.id)}, as a new change`));
+    assert.ok(same(ingotFake.changesets[0].files, v2.files), "its files are v2's again");
+    assert.equal(ingotFake.changesets.length, 5, "nothing taken out of its history");
+    assert.equal(comp.pulls, pulls + 1, "its folder follows");
+    const n = ingotFake.commits.length;
+    assert.deepEqual(await job("0".repeat(40)), { ok: false, said: "That isn't a changeset of it." });
+    withTask(task("ses_co", { status: "running", app: { ws: "ws_main", name: "recipe-box" } }));
+    const busy = await job(v1.id);
+    assert.equal(busy.ok, false, hear(busy.said));
+    assert.equal(ingotFake.commits.length, n, "nothing committed");
+  } finally {
+    for (const k of ["BOPS_RUNNER", "BOPS_RUNNER_COMPUTER", "BOPS_RUNNER_IDENTITY", "BOPS_INGOT_TOKENS"]) delete process.env[k];
+    RK.runnerKeyForTests.files(undefined);
+    Auth.orgoAuthForTests.authFile(undefined);
+    Auth.orgoAuthForTests.profile(undefined);
+    Auth.orgoAuthForTests.reset();
+    await Auth.signIn(KEY, alex);
+  }
 });
 
 await check("Restore to what it is already (nothing to change, or Ingot's empty): said, nothing committed, the computer not asked", async () => {

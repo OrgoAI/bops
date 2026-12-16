@@ -610,11 +610,11 @@ const web = { projects: [], calls: [], closed: false, liveAtOnce: false, failAtO
 /*
  * orgo-web's public URLs (lib/public-urls), as Bops' Previews use them: a label taken once across every computer
  * (LABEL_TAKEN), checkLabel's rules (INVALID_LABEL), one URL per port on a computer (PORT_TAKEN), the per computer
- * and per account caps. `web.urlRefuse(label, port)` answers a create instead, once, when it returns something.
+ * and per account caps, and with `web.passwords` each one's password (none: an orgo-web from before them). `web.urlRefuse(label, port)` answers a create instead, once, when it returns something.
  */
 const PUBLIC_RESERVED = new Set(["www", "api", "app", "admin", "edge", "staging", "test", "dev", "localhost"]);
 const urlLabelOk = (l) => typeof l === "string" && /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/.test(l) && !/^[0-9]+$/.test(l) && !/^[0-9a-f]{8}$/.test(l) && !l.startsWith("orgo-") && l.slice(2, 4) !== "--" && !PUBLIC_RESERVED.has(l);
-const urlView = (u) => ({ id: u.id, url: `https://${u.label}.orgo.dev`, hostname: `${u.label}.orgo.dev`, label: u.label, port: u.port, created_at: u.created_at, ...(u.disabled ? { disabled: true } : {}) });
+const urlView = (u) => ({ id: u.id, url: `https://${u.label}.orgo.dev`, hostname: `${u.label}.orgo.dev`, label: u.label, port: u.port, created_at: u.created_at, ...(u.disabled ? { disabled: true } : {}), ...(web.passwords ? { protected: !!u.password } : {}) });
 function publicUrlsRoute(req, url, body) {
   const m = url.pathname.match(/^\/api\/computers\/([^/]+)\/public-urls(?:\/([^/]+))?$/);
   if (!m) return null;
@@ -638,6 +638,10 @@ function publicUrlsRoute(req, url, body) {
   }
   const u = here.find((x) => x.id === urlId);
   if (!u) return json({ error: "Public URL not found" }, 404);
+  if (req.method === "PATCH" && web.passwords && body && "password" in body) {
+    u.password = body.password;
+    return json(urlView(u));
+  }
   if (req.method === "PATCH") {
     if (here.some((x) => x !== u && x.port === body.port)) return json({ error: "Port taken", code: "PORT_TAKEN" }, 409);
     u.port = body.port;
@@ -7259,6 +7263,36 @@ await check("A member's job on the app's own computer (appJob), each kind on its
   } finally {
     asMac();
     web.liveAtOnce = false;
+  }
+});
+
+await check("A co-owner's jobs on the app's own computer: its Preview's password made new, off and on, and its variables applied (what's published built again); another computer's app left alone (put back: test-app-restore.mjs)", async () => {
+  web.liveAtOnce = true;
+  web.passwords = true;
+  asRunner();
+  try {
+    const link = () => web.urls.find((u) => u.label === previewProject(DEMO).name);
+    const before = link().password;
+    const r = await job({ act: "password", to: "new" });
+    assert.deepEqual(r, { ok: true, said: "The preview of demo-app has a new password. It's in Your Apps." });
+    assert.ok(link().password && link().password !== before, "a new one on its link");
+    assert.ok(!JSON.stringify(r).includes(link().password), "the password itself never in what's said");
+    assert.deepEqual(await job({ act: "password", to: "off" }), { ok: true, said: "The preview of demo-app has no password now, so anyone with its link can open it." });
+    assert.ok(!link().password, "off");
+    assert.equal((await job({ act: "password", to: "on" })).ok, true);
+    assert.ok(link().password, "on again");
+    assert.equal((await job({ act: "password", to: "sideways" })).ok, false);
+    // Apply variables: what Published serves, built again, on Published alone.
+    let n = web.calls.length;
+    assert.deepEqual(await job({ act: "reapply" }), { ok: true, said: "Building what demo-app has published again, with its variables as they are now." });
+    assert.deepEqual(callsSince(n, "POST", /\/deployments$/).map((c) => c.path.split("/")[5]), [prodProject(DEMO).id]);
+    // An app of another computer's: refused before anything, as any job.
+    n = web.calls.length;
+    for (const j of [{ act: "password", to: "off" }, { act: "reapply" }, { act: "restore", to: "0".repeat(40) }]) assert.equal((await H.appJob("boppy", { ...j, app: "ivy-page" }, "Sam")).ok, false, j.act);
+    assert.deepEqual(writesSince(n), []);
+  } finally {
+    web.passwords = false;
+    asMac();
   }
 });
 

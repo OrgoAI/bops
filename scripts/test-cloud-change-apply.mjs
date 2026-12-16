@@ -327,6 +327,26 @@ await test("with the owner's Mac closed, a new name or call voice says what foll
   assert.equal(said(clone(fx), { name: "Maxine" }, { macOn: false }), "Sam changed Maxine's settings. Its channel names follow when Alex's Bops next opens.");
 });
 
+await test("a co-owner's pick of what Bops agent thinks with: the app's own models, kept and said alike on both; another agent's is the owner's route's alone", async () => {
+  const { MODELS } = await import(`${root}/lib/agents.ts`);
+  assert.deepEqual([...A.BOPS_MODELS], MODELS.filter((m) => m.kind === "bops").map((m) => m.id), "the cloud's list is the app's");
+  const aiCall = (body) => ({ method: "POST", path: "/api/bots/ai", body: { botId: "max", op: "update", agentId: "bops", ...body } });
+  for (const [key, model] of [
+    ["k-ai-1", A.BOPS_MODELS.at(-1)],
+    ["k-ai-2", "auto"],
+    ["k-ai-3", null],
+  ]) {
+    const mac = await onMac(fixture(), aiCall({ model }), key);
+    const cloud = inCloud(fixture(), aiCall({ model }), key);
+    assert.ok(cloud.state, `${key}: ${JSON.stringify(cloud.refused)}`);
+    assert.deepEqual(asSaved(bot(cloud.state, "max").ai), asSaved(bot(mac.state, "max").ai), `${key}: its AI`);
+    assert.deepEqual(doneOf(ws(cloud.state).changesDone[0]), doneOf(mac.done), key);
+    assert.equal(cloud.said?.text, mac.said.at(-1)?.text, key);
+  }
+  assert.equal(inCloud(fixture(), aiCall({ model: "someone-elses" }), "k-ai-4").refused.status, 400);
+  for (const body of [{ op: "add", agentId: undefined }, { agentId: "ag_0123456789", model: "claude-opus-5-5" }]) assert.equal(inCloud(fixture(), aiCall(body), "k-ai-5").refused.code, "cloud_not_yet");
+});
+
 console.log(`\ncloud change apply: ${passed} passed, ${failed} failed`);
 await later(200);
 rmSync(scratch, { recursive: true, force: true });

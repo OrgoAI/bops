@@ -1,5 +1,5 @@
 import "server-only";
-import { ADMIN_SHEET_WORDS, emailOf, KEYS_WORDS, WORDS, type MemberRole, type MembersInfo } from "@/lib/members";
+import { ADMIN_SHEET_WORDS, CO_OWNER_WORDS, emailOf, KEYS_WORDS, WORDS, type MemberRole, type MembersInfo } from "@/lib/members";
 import { accessKey, accessOf, cleanAccess, fitComputer, inviteDefault, isComputerUse, usesComputer, type MemberAccess, type MemberAccessMap } from "@/lib/member-access";
 import { sharedWsId } from "@/lib/shared";
 import { cloudDoes } from "./cloud-caps";
@@ -151,9 +151,11 @@ export async function inviteShared(body: { email?: unknown; role?: unknown; acce
  * owner's), their Use its computer (orgo-web first), or a Member's bots (Bops Cloud), as the owner's sheet does it.
  * {memberId, keys}: a Member's Keys, on its own (orgo-web keeps it: keysInOrgo); an Admin always has it.
  */
-export async function changeShared(body: { memberId?: unknown; invite?: unknown; role?: unknown; access?: unknown; keys?: unknown }): Promise<Answer> {
+export async function changeShared(body: { memberId?: unknown; invite?: unknown; role?: unknown; access?: unknown; keys?: unknown; coOwner?: unknown }): Promise<Answer> {
   const o = opened();
   if ("status" in o) return o;
+  // "Same as owner" is the owner's alone to give, on their own sheet: never an Admin's, a co-owner's included.
+  if (body.coOwner !== undefined) return no(403, "NOT_OWNER", CO_OWNER_WORDS.ownerOnly);
   if (body.keys !== undefined) {
     const memberId = memberIdIn(body.memberId);
     if (!memberId || typeof body.keys !== "boolean" || body.role !== undefined || body.access !== undefined) return no(400, "BAD_REQUEST", WORDS.whatToSend);

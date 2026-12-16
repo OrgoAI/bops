@@ -233,10 +233,11 @@ function cancel(id: string) {
 
 /**
  * What a member's turn tells the bot of who's talking (Message.member), and their role as Bops Cloud found it taking
- * their words (TurnMember.role: an Admin's turn has every bot and Your Apps at Write, chat.ts TurnOptions.member).
+ * their words (TurnMember.role: an Admin's turn has every bot and Your Apps at Write, chat.ts TurnOptions.member; `coOwner`:
+ * their yes is the owner's).
  */
 const saidBy = (m: TurnMember | undefined): MemberTurn | undefined =>
-  m ? { userId: m.userId, ...(m.email ? { email: m.email } : {}), name: m.name, ref: m.ref, ...(m.role === "admin" ? { role: "admin" as const } : {}) } : undefined;
+  m ? { userId: m.userId, ...(m.email ? { email: m.email } : {}), name: m.name, ref: m.ref, ...(m.role === "admin" ? { role: "admin" as const, ...(m.coOwner === true ? { coOwner: true as const } : {}) } : {}) } : undefined;
 
 const turnsDir = () => box.turnsDir ?? RUNNER_TURNS_DIR;
 const holdOf = () => (box.turnsDir ? join(dirname(box.turnsDir), "upgrading") : RUNNER_HOLD);
@@ -439,6 +440,12 @@ function couldnt(job: TurnJob): string {
       return `Couldn't remove ${job.site} from ${job.app}`;
     case "removeLeftOver":
       return `Couldn't remove the left over ${job.leftOver}`;
+    case "password":
+      return `Couldn't change the password of ${job.site ?? job.app}'s preview`;
+    case "restore":
+      return `Couldn't put ${job.app} back`;
+    case "reapply":
+      return `Couldn't build what ${job.app} has published again`;
     case "compactChat":
       return "Couldn't compact this chat";
     default:

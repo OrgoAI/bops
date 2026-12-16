@@ -140,8 +140,8 @@ const call = async (method, body, { query = "" } = {}) => {
   return { status: res.status, body: await res.json() };
 };
 /** DELETE /api/chats/<chatId>/messages with `body`, as the window sends it. */
-const del = async (chatId, body) => {
-  const res = await MessagesRoute.DELETE(new Request(`http://localhost:3210/api/chats/${encodeURIComponent(chatId)}/messages`, { method: "DELETE", body: JSON.stringify(body) }), {
+const del = async (chatId, body, headers = {}) => {
+  const res = await MessagesRoute.DELETE(new Request(`http://localhost:3210/api/chats/${encodeURIComponent(chatId)}/messages`, { method: "DELETE", headers, body: JSON.stringify(body) }), {
     params: Promise.resolve({ chatId }),
   });
   return { status: res.status, body: await res.json() };
@@ -326,8 +326,64 @@ await check("members are refused: nothing is deleted while a shared workspace is
     globalThis.bopsShared = null;
   }
   assert.deepEqual(ids(), ["m1", "m2"]);
-  assert.equal(callAllowed("DELETE", `/api/chats/${encodeURIComponent(BOPPY)}/messages`), false);
+  // The window lets a delete out: the app's server above decides, as a co-owner's goes on to the owner's side (below).
+  assert.equal(callAllowed("DELETE", `/api/chats/${encodeURIComponent(BOPPY)}/messages`), true);
   assert.equal(callAllowed("POST", "/api/privacy"), false);
+  reset();
+});
+
+await check("a co-owner's delete in a shared workspace goes to the owner's side for that chat alone, and takes nothing of the viewer's own; a plain Admin's, or one before the owner's Bops knows a co-owner, is refused as ever", async () => {
+  setPrivacy({ deletedDays: 7 });
+  setMessages([msg("m1", 1), msg("m2", 1)]);
+  const acts = [];
+  const open = (role, state) => {
+    const shared = { workspace: { id: "ws_owner" }, bots: [{ id: "max" }], chats: [{ id: BOPPY, botIds: ["max"] }], can: ["bots"], changes: true, ...state };
+    const at = { projectId: "p_shared", wsId: "shared:p_shared", role, name: "Acme" };
+    const copy = { openNow: () => at, data: () => ({ you: "u_viewer", state: shared, messages: [] }), refusal: () => null, acting() {}, acted() {}, failed() {}, gone() {}, refresh: async () => {}, close() {} };
+    globalThis.bopsShared = { user: S.stateUser(), key: orgoKey(), copy, subscriber: { stop() {} }, moods: { forApp: () => ({}) } };
+  };
+  // Bops Cloud: what each act sent it was.
+  const offline = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (!url.pathname.endsWith("/act")) return offline(input, init);
+    acts.push([url.pathname, JSON.parse(init.body).act]);
+    return Response.json({ ok: true, macOn: true, cloud: true }, { status: 202 });
+  };
+  const { sharedChangesOpen } = await import(`${root}/lib/server/shared.ts`);
+  const { cloudUrl } = await import(`${root}/lib/server/cloud.ts`);
+  try {
+    for (const [role, state] of [["admin", {}], ["member", { coOwner: true }]]) {
+      open(role, state);
+      assert.equal(sharedChangesOpen()?.coOwner ?? false, false, role);
+      for (const body of [{ ids: ["m1"] }, { all: true }]) assert.deepEqual(await del(BOPPY, body), { status: 403, body: { error: "In a shared workspace, only its owner deletes messages." } }, role);
+    }
+    open("admin", { coOwner: true });
+    assert.equal(sharedChangesOpen()?.coOwner, true);
+    // Not from the window, or another chat than the shared workspace's: refused here, nothing sent.
+    const fromWindow = { "x-bops-window": UI };
+    assert.equal((await del("grp_team", { all: true }, fromWindow)).status, 403);
+    assert.deepEqual(await del(BOPPY, { all: true }), { status: 403, body: { error: "Only from the Bops window." } });
+    assert.deepEqual(acts, []);
+    for (const body of [{ ids: ["m1", "m2"] }, { all: true }]) {
+      const r = await del(BOPPY, body, fromWindow);
+      assert.deepEqual([r.status, r.body.ok, r.body.sent], [200, true, true]);
+    }
+    const path = `/api/chats/${encodeURIComponent(BOPPY)}/messages`;
+    assert.deepEqual(acts, [{ ids: ["m1", "m2"] }, { all: true }].map((body) => [`${new URL(cloudUrl()).pathname.replace(/\/$/, "")}/v1/ws/p_shared/act`, { act: "change", method: "DELETE", path, body }]));
+    assert.deepEqual(ids(), ["m1", "m2"], "the viewer's own messages stay");
+    // A change someone makes in one of the user's own workspaces, done by this Mac while that shared one is open: done
+    // here, on the user's own chat, and never passed on to the chat of the same id there.
+    const { asChange } = await import(`${root}/lib/server/change-replay.ts`);
+    const sent = acts.length;
+    const own = await asChange({ name: "Sam" }, () => del(BOPPY, { all: true }, fromWindow));
+    assert.deepEqual([own.status, own.body.sent, own.body.deleted], [200, undefined, 2]);
+    assert.equal(acts.length, sent, "nothing sent to the shared workspace");
+  } finally {
+    globalThis.bopsShared = null;
+    globalThis.fetch = offline;
+  }
+  assert.deepEqual(ids(), [], "done on the user's own chat");
   reset();
 });
 

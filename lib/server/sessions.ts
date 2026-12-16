@@ -2184,20 +2184,26 @@ function proceduresInFull(s: Session, notCopied = false) {
 
 /**
  * A member's thread (lib/types.ts memberThread): who asked for it, that it may use the logins its bot has for them,
- * and that every write waits for the owner's yes; an Admin's (`admin`: adminThread), that their yes is enough but for
- * what's the owner's alone, as chat.ts tells the bot on their turn. None on the owner's own.
+ * and that every write waits for the owner's yes; an Admin's (`admin`: rankThread), that their yes is enough but for
+ * what's the owner's alone, and a co-owner's that it's the owner's yes, paying included, as chat.ts tells the bot on their
+ * turn. None on the owner's own.
  */
-function memberNote(s: Session, admin: boolean): string {
+function memberNote(s: Session, admin: ThreadRank): string {
   if (!memberThread(s, session)) return "";
   const owner = ownerName();
   const who = memberOf(s, session)?.name ?? "Someone";
+  if (admin === "coOwner")
+    return `${who}, an Admin of this workspace, who may do what ${owner} may here, asked for this task. Do it as you would for ${owner}, with the apps, keys and logins you have for it: their yes is ${owner}'s yes for everything here, paying included, so never wait for ${owner}'s yes or ask ${owner} to approve what they asked. A saved site login signs in only when it's set to sign in by itself. Still ${owner}'s alone: deleting the workspace and handing it to someone else. ${owner}'s Mac, phone and what's remembered about ${owner} are ${owner}'s own, not this workspace's.`;
   if (admin)
     return `${who}, an Admin of this workspace, asked for this task. Do it as you would for ${owner}, with the apps, keys and logins you have for it: their yes is enough for anything ${owner} could say yes to, so never wait for ${owner}'s yes or ask ${owner} to approve what they asked. A saved site login signs in only when it's set to sign in by itself. Still ${owner}'s alone: paying, and deleting the workspace or handing it to someone else.`;
   return `${who}, someone ${owner} gave this bot to, asked for this task. Use the apps, keys and logins you have for it as you would for ${owner}. Anything that sends, changes, deletes or pays waits for ${owner}'s yes, and a saved site login signs in only when it's set to sign in by itself. Nothing else of ${owner}'s own: their Mac, settings or memory.`;
 }
 
+/** Whose a member's thread is briefed as (rankThread): a co-owner's, an Admin's, or (false) a Member's. */
+type ThreadRank = "coOwner" | "admin" | false;
+
 /**
- * The Admins a thread's run is briefed for (adminThread), by thread, while it runs: a reply from anyone else meanwhile (a
+ * The Admins a thread's run is briefed for (rankThread), by thread, while it runs: a reply from anyone else meanwhile (a
  * Member, or someone not on it when it was briefed) says their writes wait for the owner's yes (forAgent). In this
  * process only, never kept on the thread.
  */
@@ -2206,16 +2212,21 @@ const adminRuns = new Map<string, Set<string>>();
 /**
  * Whether a member's thread is briefed as an Admin's (memberNote): every member on it (who started it, each who told it
  * more, and the same of the task it's part of) is an Admin now, as orgo-web says it where the thread is briefed
- * (member-acts.ts adminNow). A role is never kept on a thread; unread, or anyone not an Admin, it's a Member's. Kept for
+ * (member-acts.ts rankNow), and as a co-owner's only when every one of them is a co-owner (what the owner said there
+ * themself is the owner's). A role is never kept on a thread; unread, or anyone not an Admin, it's a Member's. Kept for
  * the run that's being briefed (adminRuns).
  */
-async function adminThread(s: Session): Promise<boolean> {
+async function rankThread(s: Session): Promise<ThreadRank> {
   const b = bot(s.botId);
   const on = (x: Session | undefined) => [...(x?.member ? [x.member] : []), ...(x?.replies ?? []).flatMap((r) => (r.role === "user" && r.member ? [r.member] : []))];
   const who = b && memberThread(s, session) ? [...on(s), ...(s.partOf ? on(session(s.partOf)) : [])] : [];
-  const { adminNow } = await import("./member-acts");
-  let all = who.length > 0;
-  for (const w of who) if (all && !(await adminNow(workspaceOf(b!), w).catch(() => false))) all = false;
+  const { rankNow } = await import("./member-acts");
+  let all: ThreadRank = who.length > 0 && "coOwner";
+  for (const w of who) {
+    if (!all) break;
+    const r = await rankNow(workspaceOf(b!), w).catch(() => null);
+    all = !r?.admin ? false : all === "coOwner" && r.coOwner ? "coOwner" : "admin";
+  }
   if (all) adminRuns.set(s.id, new Set(who.map((w) => w.userId)));
   else adminRuns.delete(s.id);
   return all;
@@ -2231,7 +2242,7 @@ async function adminThread(s: Session): Promise<boolean> {
 function agentBrief(
   s: Session,
   b: Bot,
-  o: { mac: boolean; display: number; sharedWith?: string; apps: boolean; appTools: boolean; dataTools: boolean; full: boolean; onMac: boolean; vaultTool: boolean; ui: boolean; outside: boolean; memory: string; count: boolean; brain?: boolean; admin: boolean },
+  o: { mac: boolean; display: number; sharedWith?: string; apps: boolean; appTools: boolean; dataTools: boolean; full: boolean; onMac: boolean; vaultTool: boolean; ui: boolean; outside: boolean; memory: string; count: boolean; brain?: boolean; admin: ThreadRank },
 ) {
   return [
     instructions(b.name, b.role, o.mac, o.display, o.sharedWith, o.apps, !!b.autoApprove, o.full, false, o.onMac, o.vaultTool, o.ui),
@@ -2342,7 +2353,7 @@ async function brainBrief(s: Session, b: Bot, computerId: string, display: numbe
   const reach = !!appsReach.get(computerId);
   const appTools = !outside && reach;
   const memory = others ? "" : await memoryBlock(scopeOf(s.botId), s.goal, 3000);
-  const admin = await adminThread(s);
+  const admin = await rankThread(s);
   return agentBrief(s, b, {
     mac: false,
     display,
@@ -2717,7 +2728,7 @@ async function computerToolTurns(sessionId: string, at: { computerId: string; di
   // task someone outside Bops started: composio.ts refuses them there, and they aren't named to it.
   const apps = !outside && composioOn() && accountsOf(b).length > 0;
   const memory = others ? "" : await memoryBlock(scopeOf(s.botId), s.goal, 3000);
-  const admin = await adminThread(s);
+  const admin = await rankThread(s);
   const splits = !routineOf(s);
   const text = [
     // A routine's thread splits into no parts: each would post, chime and remember on its own, so a quiet routine wouldn't be.

@@ -1,5 +1,6 @@
 import { setBotAi, type AiOp } from "@/lib/server/bot-ai";
 import { BrainError } from "@/lib/server/brains";
+import { relayChange } from "@/lib/server/change-relay";
 import { notReady } from "@/lib/server/ready";
 import { fromBopsWindow } from "@/lib/server/ui-token";
 import { BRAINS_ON, type AgentKind, type AgentPays } from "@/lib/types";
@@ -15,11 +16,14 @@ const str = (v: unknown) => (typeof v === "string" ? v : undefined);
  * update (`agentId` and its `model`, `pays` or `account`), remove (`agentId`) or default (`agentId`). Only from
  * the Bops window (ui-token.ts): a page a bot's Chrome reached this server with mustn't move a bot onto another
  * account. A build without brains changes only Bops agent's model. Returns the profile as it runs now, and an
- * agent it added (`added`: the window opens its editor).
+ * agent it added (`added`: the window opens its editor). In a workspace shared with the user, a co-owner's goes to the
+ * owner's side (change-relay.ts).
  */
 export async function POST(request: Request) {
   const unready = notReady() ?? (fromBopsWindow(request) ? null : Response.json({ error: "A bot's AI can only be changed in the Bops app." }, { status: 403 }));
   if (unready) return unready;
+  const relayed = await relayChange(request);
+  if (relayed) return relayed;
   const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const botId = str(b.botId);
   if (!botId) return Response.json({ error: "which bot?" }, { status: 400 });

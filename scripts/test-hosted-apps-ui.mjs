@@ -2626,6 +2626,51 @@ await test("only an authorized Admin can confirm publication or roll back the pu
   assert.match(actLine({key:"k",userId:"u",name:"Ada",act:"deploy",env:"prod",ok:false,said:"No.",at:1}),/^Ada tried to publish it: No\. · /);
 });
 
+await test("a co-owner's app has its Preview password, Apply variables and the whole app put back, each sent as its own act once confirmed; a plain Admin's and a Member's have none of them", async () => {
+  const {SharedAppsPage,actLine}=await import(pathToFileURL(`${root}/components/app/shared-apps.tsx`).href);
+  routes={"/api/workspaces/shared":{body:{ok:true}}};
+  const state=(role,coOwner)=>{ const st=sharedReviewState("write",role,role==="admin"); return {...st,shared:{...st.shared,adminActs:role==="admin",...(coOwner?{coOwner:true}:{})}}; };
+  const ours="[data-co-password],[data-apply-variables],[data-put-back]";
+  for(const [role,coOwner] of [["admin",false],["member",false],["member",true]]) {
+    const m=await mount(h(SharedAppsPage,{state:state(role,coOwner)}));
+    try {
+      await click(button(m.box,"Open shop"));
+      await click(button(m.box,"Technical details"));
+      assert.equal(m.box.querySelector(ours),null,`${role} ${coOwner}`);
+    } finally { await m.done(); }
+  }
+  const m=await mount(h(SharedAppsPage,{state:state("admin",true)}));
+  try {
+    await click(button(m.box,"Open shop"));
+    await click(button(m.box,"Technical details"));
+    const sent=(n)=>posts(n,"/api/workspaces/shared").map(c=>c.body.act);
+    const yes=async(label)=>click([...m.box.querySelectorAll("button")].filter(b=>b.textContent===label).at(-1));
+    // A new password and turning it off are asked first.
+    let n=calls.length;
+    await click(m.box.querySelector("[data-password-new]"));
+    assert.deepEqual(sent(n),[],"asked first");
+    await yes(m.box.querySelector("[data-password-new]").textContent);
+    assert.deepEqual(sent(n),[{act:"password",app:"shop",to:"new"}]);
+    n=calls.length;
+    await click(m.box.querySelector("[data-password-off]"));
+    await yes(m.box.querySelector("[data-password-off]").textContent);
+    assert.deepEqual(sent(n),[{act:"password",app:"shop",to:"off"}]);
+    n=calls.length;
+    await click(m.box.querySelector('[data-apply-variables="shop"]'));
+    assert.deepEqual(sent(n),[{act:"reapply",app:"shop"}]);
+    if(!m.box.querySelector("[data-put-back]")) await click([...m.box.querySelectorAll("button")].find(b=>/put the whole app back/i.test(b.textContent)));
+    assert.equal(m.box.querySelector('[data-put-back-to="cs2"]'),null,"where it is now isn't one to go back to");
+    n=calls.length;
+    await click(m.box.querySelector('[data-put-back-to="cs1"]'));
+    assert.deepEqual(sent(n),[],"asked first");
+    await click([...m.box.querySelector("[data-put-back]").querySelectorAll("button")].filter(b=>!b.hasAttribute("data-put-back-to")&&!b.disabled).find(b=>/back/i.test(b.textContent)));
+    assert.deepEqual(sent(n),[{act:"restore",app:"shop",to:"cs1"}]);
+    // Nothing of the owner's alone came with it.
+    assert.ok(!/Delete workspace|Hand over/i.test(m.box.textContent));
+  } finally { await m.done(); }
+  for(const act of ["password","restore","reapply"]) assert.match(actLine({key:"k",userId:"u",name:"Ada",act,ok:true,at:1}),/^Ada /);
+});
+
 // An Admin's review, opened, with its Publish confirmation (what it says, where it goes) when there's one to open.
 const sharedAdmin = async (app, fn, role = "admin") => {
   const {SharedAppsPage}=await import(pathToFileURL(`${root}/components/app/shared-apps.tsx`).href);

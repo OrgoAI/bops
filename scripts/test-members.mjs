@@ -1836,6 +1836,82 @@ console.log("ok - bot access: only for the membership it was set in, so someone 
 }
 console.log("ok - Keys: given and taken away in orgo-web alone, never an Admin's, the owner's or a guest's; each refusal in the app's words");
 
+{
+  // "Same as owner" (MEMBER_CO_OWNER_ROUTE): orgo-web keeps it on an Admin, only the owner sets it, on the owner's own sheet.
+  const O = await import(`${root}/lib/server/orgo.ts`);
+  const MEMBERS_PATH = `/api/workspaces/${WS}/members`;
+  const PATCH_MEMBERS = `PATCH ${MEMBERS_PATH}`;
+  replies = usual();
+  assert.deepEqual(O.MEMBER_CO_OWNER_ROUTE, { method: "PATCH", path: "/api/workspaces/{projectId}/members", field: "coOwner" }, "the route in one place");
+  const coOf = (id) => r.body.people.find((p) => p.id === id).coOwner;
+  // An orgo-web from before it: nobody is one, and no switch is offered.
+  r = await get();
+  assert.deepEqual([r.body.people.some((p) => "coOwner" in p), r.body.coOwners], [false, undefined]);
+  // One that keeps it: an Admin alone is one, and only a real yes.
+  list = { members: MEMBERS.map((m) => (m.id === "u-sam" || m.id === "u-jamie" ? { ...m, coOwner: true } : m)), invites: INVITES, seats: seatsOf(), can: { managePeople: true, ownerPowers: true } };
+  r = await get();
+  assert.deepEqual([coOf("u-sam"), coOf("u-jamie"), coOf("u-guest"), r.body.coOwners], [true, undefined, undefined, true]);
+  list = { ...list, members: MEMBERS.map((m) => (m.id === "u-sam" ? { ...m, coOwner: "yes" } : m)) };
+  r = await get();
+  assert.equal(coOf("u-sam"), undefined);
+  // On, then off: orgo-web is asked with {memberId, coOwner} alone.
+  replies[PATCH_MEMBERS] = (c) => json(200, { success: true, coOwner: c.body.coOwner });
+  n = calls.length;
+  for (const on of [true, false]) assert.deepEqual(await route("PATCH", { memberId: "u-sam", coOwner: on }), { status: 200, body: { ok: true } });
+  assert.deepEqual(
+    calls.slice(n).filter((c) => c.method === "PATCH").map((c) => [c.path, c.body]),
+    [
+      [MEMBERS_PATH, { memberId: "u-sam", coOwner: true }],
+      [MEMBERS_PATH, { memberId: "u-sam", coOwner: false }],
+    ],
+  );
+  // Never sent: a Member, the owner, someone not there, or with anything beside it.
+  n = calls.length;
+  for (const [body, status, code] of [
+    [{ memberId: "u-jamie", coOwner: true }, 409, "CO_OWNER_NEEDS_ADMIN"],
+    [{ memberId: "u-owner", coOwner: true }, 400, "SELF"],
+    [{ memberId: "u-nobody", coOwner: true }, 404, "GONE"],
+    [{ memberId: "u-sam", coOwner: true, role: "admin" }, 400, "BAD_REQUEST"],
+    [{ memberId: "u-sam", coOwner: true, keys: true }, 400, "BAD_REQUEST"],
+    [{ memberId: "u-sam", coOwner: "yes" }, 400, "BAD_REQUEST"],
+    [{ invite: "pat@example.com", coOwner: true }, 400, "BAD_REQUEST"],
+  ]) {
+    r = await route("PATCH", body);
+    assert.deepEqual([r.status, r.body.code], [status, code], JSON.stringify(body));
+  }
+  assert.equal(calls.slice(n).filter((c) => c.method === "PATCH").length, 0, "orgo-web never asked");
+  const W = M.CO_OWNER_WORDS;
+  for (const [reply, status, code, error] of [
+    // An orgo-web that takes it only from the owner signed in there, never from a key: where to change it, in plain words.
+    [() => json(403, { error: "Choose co-owners on Orgo while signed in.", code: "SESSION_REQUIRED" }), 409, "SESSION_REQUIRED", W.session],
+    [() => json(403, { error: "Only the owner", code: "OWNER_ONLY" }), 403, "NOT_OWNER", W.ownerOnly],
+    [() => json(409, { error: "Admin first", code: "CO_OWNER_NEEDS_ADMIN" }), 409, "CO_OWNER_NEEDS_ADMIN", W.needsAdmin],
+    [() => json(409, { error: "Guests can't", code: "CO_OWNER_GUEST" }), 409, "CO_OWNER_GUEST", W.guest],
+    [() => json(503, { error: "Later", code: "CO_OWNER_UNAVAILABLE" }), 503, "CO_OWNER_NOT_READY", W.notReady],
+    [() => json(400, { error: "role is required" }), 503, "CO_OWNER_NOT_READY", W.notReady],
+    [() => json(200, { success: true }), 503, "CO_OWNER_NOT_READY", W.notReady],
+    [() => json(200, { success: true, coOwner: false }), 502, "CO_OWNER_UNCHANGED", W.unchanged],
+    [() => json(404, { error: "Member not found" }), 404, "GONE", M.WORDS.gone],
+    [offline, 502, "CO_OWNER_UNCHANGED", W.unreachable],
+  ]) {
+    replies[PATCH_MEMBERS] = reply;
+    r = await route("PATCH", { memberId: "u-sam", coOwner: true });
+    assert.deepEqual([r.status, r.body.code, r.body.error], [status, code, error]);
+  }
+  // Made a Member by someone who isn't the owner: orgo-web's refusal, said plainly.
+  replies[PATCH_MEMBERS] = () => json(403, { error: "Only the owner can change a co-owner.", code: "OWNER_ONLY" });
+  r = await route("PATCH", { memberId: "u-sam", role: "viewer" });
+  assert.deepEqual([r.status, r.body.code, r.body.error], [403, "OWNER_ONLY", W.lowering]);
+  // The same code for someone who may not manage people at all: never said as a co-owner's.
+  replies[PATCH_MEMBERS] = () => json(403, { error: "Only the owner or an admin can do this.", code: "OWNER_ONLY" });
+  r = await route("PATCH", { memberId: "u-sam", role: "viewer" });
+  assert.deepEqual([r.status, r.body.code, r.body.error], [403, "NOT_OWNER", M.WORDS.notOwner]);
+  for (const w of Object.values(W)) noDashes(w);
+  list = { members: MEMBERS, invites: INVITES, seats: seatsOf() };
+  replies = usual();
+}
+console.log("ok - Same as owner: on and off for an Admin in orgo-web alone, by the owner alone; each refusal in the app's words, the one that wants them signed in on orgo.ai too");
+
 process.chdir(tmpdir());
 rmSync(scratch, { recursive: true, force: true });
 console.log("all passed");

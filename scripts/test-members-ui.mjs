@@ -513,7 +513,7 @@ await test("no dashes, and the sheet says the bots you pick, never the saved log
 
 await test("Member and None say what people get, and keys on the computers are said whenever anyone else is in", async () => {
   // An Admin's line says what only the owner does; a Member's never promises orgo.ai (a staff owned workspace keeps a Member without Use its computer off there).
-  assert.equal(M.ROLE_LINES.admin, "Every bot, its computer and your apps, and adding people. Only you can delete this workspace.");
+  assert.equal(M.ROLE_LINES.admin, "Everything you can do here, approving payments too. Only you can delete this workspace.");
   assert.ok(!/orgo\.ai/.test(M.ROLE_LINES.viewer));
   assert.match(M.ACCESS_TIPS.none, /^Can't see this bot in Bops\. On orgo\.ai they still see its computer\.$/);
   const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -947,6 +947,27 @@ await test("an Admin's sheet while orgo-web or Bops Cloud don't let them change 
   assert.match(jamie.textContent, /Member/);
   assert.ok(buttonOf(rowOf(box, "Ada Admin"), "Leave"));
   await done();
+});
+
+/* ---------------- Same as owner ---------------- */
+
+await test("Same as owner: the owner's switch on an Admin alone, with what it lets them do; a refusal says where to change it; nobody else sees a switch", async () => {
+  const W = M.CO_OWNER_WORDS;
+  const ada = { id: "m2", name: "Ada Park", email: "ada@example.com", role: "admin", guest: false, access: { others: "none", bots: {} } };
+  const fake = bops();
+  fake.info.people.push({ ...ada }, { ...ada, id: "m3", name: "Brave Lion", email: undefined, guest: true });
+  // An orgo-web from before it: no switch.
+  let m = await mount(h(S.Members, { state: base, onClose: noop, onUpgrade: noop }));
+  assert.equal(m.box.querySelector("[data-co-owner]"), null);
+  await m.done();
+  // Nor from one that has it: an Admin has what the owner has here already, so there's nothing to turn on, or to say by a name.
+  fake.info.coOwners = true;
+  fake.info.people.find((p) => p.id === "m2").coOwner = true;
+  m = await mount(h(S.Members, { state: base, onClose: noop, onUpgrade: noop }));
+  assert.equal(m.box.querySelector("[data-co-owner]"), null);
+  assert.ok(!rowOf(m.box, "Ada Park").textContent.includes(W.row));
+  await m.done();
+  for (const w of Object.values(W)) assert.ok(!/[–—]/.test(w) && !w.includes(" - "), w);
 });
 
 console.log(`${passed} passed`);

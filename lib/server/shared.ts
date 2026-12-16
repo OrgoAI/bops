@@ -1,5 +1,6 @@
 import "server-only";
 import { BOPS_DEVICE_HEADER, type MemberAct, type SharedKey, type SharedWsState } from "@/cloud/protocol";
+import { isCoOwner } from "@/lib/member-access";
 import type { SharedOpen, SharedWorkspace } from "@/lib/shared";
 import type { AppState } from "@/lib/types";
 import { appHeaders } from "./app-version";
@@ -268,7 +269,7 @@ export function sharedKeysOpen(): {
  * request), the user's role and what they may change there (SharedWsSlice.can), and its bots. Null when none is open for
  * the signed-in user.
  */
-export function sharedSkillsOpen(): { projectId: string; name: string; role: "admin" | "member"; can: string[]; botIds: string[] } | null {
+export function sharedSkillsOpen(): { projectId: string; name: string; role: "admin" | "member"; can: string[]; botIds: string[]; coOwner: boolean } | null {
   const open = openNow();
   if (!open || (open.at.role !== "admin" && open.at.role !== "member")) return null;
   const s = open.data?.state;
@@ -278,16 +279,20 @@ export function sharedSkillsOpen(): { projectId: string; name: string; role: "ad
     role: open.at.role,
     can: Array.isArray(s?.can) ? s.can.filter((x): x is string => typeof x === "string") : [],
     botIds: (Array.isArray(s?.bots) ? s.bots : []).flatMap((b) => (typeof b?.id === "string" ? [b.id] : [])),
+    coOwner: isCoOwner(open.at.role, s?.coOwner),
   };
 }
 
 /**
  * The shared workspace open now, for a change made there from this window (change-relay.ts): the id the window has for it,
- * its bots, what the user may change there (SharedWsSlice.can) and whether the owner's Bops takes it (SharedWsSlice.changes). Null
- * when none is open for the signed-in user.
+ * its bots and chats, what the user may change there (SharedWsSlice.can), whether the owner's Bops takes it
+ * (SharedWsSlice.changes), and whether the user is a co-owner there whose acts go through (SharedWsSlice.coOwner). Null
+ * when none is open for the signed-in user, and while this Mac does someone's change in one of the user's own workspaces
+ * (changeBy, as sharedOpen): passed on, it would be done in the workspace the window has open, on a bot or chat of the same
+ * id there (every workspace's first bot has the same one).
  */
-export function sharedChangesOpen(): { wsId: string; botIds: string[]; can: string[]; changes: boolean } | null {
-  const open = openNow();
+export function sharedChangesOpen(): { wsId: string; botIds: string[]; chatIds: string[]; can: string[]; changes: boolean; coOwner: boolean } | null {
+  const open = changeBy() ? null : openNow();
   if (!open) return null;
   // (What Bops Cloud sent, unchecked: an older one's, or one still loading, may lack any of it.)
   const s = open.data?.state;
@@ -296,8 +301,16 @@ export function sharedChangesOpen(): { wsId: string; botIds: string[]; can: stri
     botIds: (Array.isArray(s?.bots) ? s.bots : []).flatMap((b) => (typeof b?.id === "string" ? [b.id] : [])),
     can: Array.isArray(s?.can) ? s.can.filter((x): x is string => typeof x === "string") : [],
     changes: s?.changes === true,
+    chatIds: (Array.isArray(s?.chats) ? s.chats : []).flatMap((c) => (typeof c?.id === "string" ? [c.id] : [])),
+    coOwner: open.at.role === "admin" && s?.coOwner === true,
   };
 }
+
+/**
+ * Whether the user is a co-owner of the shared workspace open now, and what's the owner's and a co-owner's goes through
+ * (SharedWsSlice.coOwner): the owner's window's things open for them (member-access.ts CO_OWNER_POWERS).
+ */
+export const sharedCoOwner = (): boolean => sharedChangesOpen()?.coOwner === true;
 
 /**
  * What the window is shown: with a shared workspace open, its state in place of the user's own

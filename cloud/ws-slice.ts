@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { appsOpenTo } from "./apps-team.ts";
 import { groupKeyOf } from "./group-key.ts";
-import { accessOf, adminAccess, appsLevelOf, cleanPowers, currentFor, holdsKeys, isAccessLevel, levelOf, permits, powersOf, seesChat, usesComputer, type AccessLevel, type MemberAccess, type MemberAccessMap } from "./member-access.ts";
-import { DELETE_CODE_MS, GITHUB_ACT_KINDS, KEY_NAME, PREVIEW_PASSWORD, type AppJobKind, type SharedApp, type SharedAppRemoval, type SharedApps, type SharedGroup, type SharedKey, type SharedRoom, type SharedWsSlice, type WsRole } from "./protocol.ts";
+import { accessOf, adminAccess, appsLevelOf, cleanPowers, currentFor, holdsKeys, isAccessLevel, isCoOwner, levelOf, permits, powersOf, seesChat, usesComputer, type AccessLevel, type MemberAccess, type MemberAccessMap } from "./member-access.ts";
+import { CO_OWNER_APP_KINDS, DELETE_CODE_MS, GITHUB_ACT_KINDS, KEY_NAME, PREVIEW_PASSWORD, type AppJobKind, type SharedApp, type SharedAppRemoval, type SharedApps, type SharedGroup, type SharedKey, type SharedRoom, type SharedWsSlice, type WsRole } from "./protocol.ts";
 
 /**
  * What a member of a shared workspace is shown of its owner's state (members.ts, GET /v1/ws/:projectId/state),
@@ -77,6 +77,8 @@ const ADMIN_BOT: Spec = { ...BOT, persona: true, autoApprove: true, dataOff: tru
 /** With Keys (keysOf): the keys each bot may use too (Bot.keys: names only), which they switch (the "key" act). */
 const KEYS_BOT: Spec = { ...BOT, keys: true };
 const ADMIN_KEYS_BOT: Spec = { ...ADMIN_BOT, keys: true };
+/** A co-owner's, besides: which AI each bot thinks with (Bot.ai), never the account an agent runs on (the owner's own AI plans and keys). */
+const CO_OWNER_AI = { ai: { agents: [{ id: true, kind: true, pays: true, model: true }], default: true } } satisfies Spec;
 /** `readAt` is the owner's own (their unread dots), and `typing` is never synced: the moods say it. */
 const CHAT: Spec = { id: true, kind: true, botIds: true, title: true, createdAt: true, workspaceId: true };
 const SESSION: Spec = {
@@ -241,6 +243,10 @@ export type SliceViewer = {
   computerUse?: boolean;
   /** The owner's sign in email, as orgo-web says it (WsAccess.ownerEmail): whether the workspace has apps (appsOpenFor). */
   ownerEmail?: string;
+  /** A co-owner, as orgo-web said it (WsAccess.coOwner): only ever beside role "admin". */
+  coOwner?: boolean;
+  /** With `coOwner`: what they may do goes through now (members.ts coOwnerGate): SharedWsSlice.coOwner. */
+  coOwnerActs?: boolean;
   /** Whether the owner's Bops is new enough for an Admin's acts (protocol.ts ADMIN_POWERS_MIN_VERSION): SharedWsSlice.adminActs. */
   adminActs?: boolean;
   /** Whether it publishes for an Admin (protocol.ts ADMIN_PUBLISH_MIN_VERSION): SharedWsSlice.adminPublish. */
@@ -264,6 +270,8 @@ export type SliceViewer = {
   appRemove?: boolean;
   /** Whether the viewer's own Bops knows the remove acts, removal rows and an act going on a computer (protocol.ts CLOUD_ALL_MIN_VERSION): else they're left out (appsFor). */
   appActsSeen?: boolean;
+  /** Whether the viewer's own Bops knows a co-owner's acts on an app (protocol.ts CO_OWNER_MIN_VERSION): else they're left out (appsFor). */
+  coOwnerSeen?: boolean;
 };
 /** The owner, as sharedSlice takes them (who they are doesn't change what they see: all of it). */
 export const OWNER_VIEW: SliceViewer = { role: "owner", id: "" };
@@ -472,11 +480,13 @@ export function vouchedSites(name: string, host: Record<string, unknown>, sites:
 export const COMMIT_SEEN: Spec = { id: true, message: true, author: true, at: true, changes: { added: true, modified: true, deleted: true } };
 /** `env`: where it went, its Preview or Published (none: from a Bops before, Published's). */
 export const DEPLOY_SEEN: Spec = { id: true, state: true, at: true, rollback: true, when: true, live: true, canRollback: true, site: true, env: true };
-const ACT_SEEN: Spec = { key: true, userId: true, name: true, act: true, site: true, domain: true, leftOver: true, env: true, ok: true, going: true, said: true, at: true };
+const ACT_SEEN: Spec = { key: true, userId: true, name: true, act: true, site: true, domain: true, leftOver: true, env: true, to: true, ok: true, going: true, said: true, at: true };
 /** A member's act on an app a Bops from before GITHUB_ACTS_MIN_VERSION doesn't know (its window would read one as a domain's). */
 const GITHUB_ACT = new Set<string>(GITHUB_ACT_KINDS);
 /** A member's act on an app a Bops from before CLOUD_ALL_MIN_VERSION doesn't know (SliceViewer.appActsSeen). */
 const REMOVE_ACT = new Set(["remove", "removeSite", "removeLeftOver", "deleteCode"]);
+/** A co-owner's act on an app (protocol.ts CoOwnerAppAct) a Bops from before CO_OWNER_MIN_VERSION doesn't know (SliceViewer.coOwnerSeen). */
+const CO_OWNER_ACT = new Set<string>(CO_OWNER_APP_KINDS);
 /** A left over on the app's computer (AppForMembers.leftOver): its name and port, never its id. Write only. */
 export const LEFT_OVER_SEEN: Spec = { name: true, port: true, link: true };
 /** An app someone removed (Workspace.appsRemoved). */
@@ -493,12 +503,13 @@ export type AppViews = Record<string, { view: Record<string, unknown>; at: numbe
 /**
  * Whether a member's act on an app is one `viewer`'s Bops knows: the GitHub ones from GITHUB_ACTS_MIN_VERSION
  * (githubSeen), and from CLOUD_ALL_MIN_VERSION (appActsSeen) the remove ones and any other going on a computer (an older
- * window reads a going row as done). One it doesn't is left out.
+ * window reads a going row as done), and a co-owner's from CO_OWNER_MIN_VERSION (coOwnerSeen). One it doesn't is left out.
  */
 const actSeenBy = (viewer: SliceViewer) => (x: unknown) => {
   if (!isObject(x)) return true;
   const act = String(x.act);
   if (GITHUB_ACT.has(act)) return !!viewer.githubSeen;
+  if (CO_OWNER_ACT.has(act)) return !!viewer.coOwnerSeen;
   if (viewer.appActsSeen) return true;
   return !REMOVE_ACT.has(act) && x.going !== true;
 };
@@ -896,7 +907,9 @@ export function sharedSlice(blob: Record<string, unknown>, ws: string, viewer: S
   const can = access ? powersOf(viewer.role, access.can) : undefined;
   // A bot's settings to someone with Bot settings (an Admin always), once the owner's Bops takes a Member's (`changes`).
   const settings = viewer.role === "admin" || (!!viewer.changes && !!can?.includes("bots"));
-  const botSpec = settings ? (keys ? ADMIN_KEYS_BOT : ADMIN_BOT) : keys ? KEYS_BOT : BOT;
+  const co = isCoOwner(viewer.role, viewer.coOwner) && !!viewer.coOwnerActs;
+  const base = settings ? (keys ? ADMIN_KEYS_BOT : ADMIN_BOT) : keys ? KEYS_BOT : BOT;
+  const botSpec: Spec = co ? { ...(base as Record<string, Spec>), ...CO_OWNER_AI } : base;
   const seesAll = !!access && seesEveryBot(access, list(blob.bots).flatMap((b) => (typeof b.id === "string" && wsOfBot(b) === ws ? [b.id] : [])));
   return {
     workspace: s.workspace ? (keep(s.workspace, viewer.role === "member" ? WORKSPACE : ADMIN_WORKSPACE) as Record<string, unknown>) : null,
@@ -921,6 +934,9 @@ export function sharedSlice(blob: Record<string, unknown>, ws: string, viewer: S
     // The owner's Bops takes an Admin's acts (members.ts adminGate), said to anyone but the owner: an Admin answers the
     // owner's own asks then, and a Member's window says an Admin can. An Admin's says when it can't yet (ownerOld).
     ...(access && viewer.adminActs ? { adminActs: true as const } : access && viewer.role === "admin" ? { ownerOld: true as const } : {}),
+    // A co-owner, once what they may do goes through (members.ts coOwnerGate): part of the fingerprint, so being made one,
+    // or not one any more, gives them a new one.
+    ...(access && co ? { coOwner: true as const } : {}),
     // An Admin's Publish in Your Apps, once the owner's Bops takes it (members.ts adminGate).
     ...(access && viewer.role === "admin" && viewer.adminPublish ? { adminPublish: true as const } : {}),
     // Where an app publishes on GitHub, its Link and Bring in, at Your Apps Write, for whoever has the power of Publish (an
@@ -928,7 +944,8 @@ export function sharedSlice(blob: Record<string, unknown>, ws: string, viewer: S
     ...(apps?.level === "write" && viewer.githubActs && (viewer.role === "admin" || !!can?.includes("appSecrets")) ? { appGithub: true as const } : {}),
     // In a workspace where everything goes through the cloud, the kinds of job the apps' own computers do now (cloud/config.ts
     // appJobs), at Your Apps Write, to a Bops that knows them: its buttons go there, never to the owner's Mac.
-    ...(apps?.level === "write" && viewer.appActsSeen && viewer.appJobs ? { appJobs: viewer.appJobs } : {}),
+    // (A co-owner's kinds only to one: CoOwnerAppAct.)
+    ...(apps?.level === "write" && viewer.appActsSeen && viewer.appJobs ? { appJobs: viewer.appJobs.filter((k) => co || !CO_OWNER_ACT.has(k)) } : {}),
     // Remove app, a site or a left over, at Your Apps Write, for an Admin or a Member with Remove apps on, once it's done here.
     ...(apps?.level === "write" && viewer.appActsSeen && viewer.appRemove && (viewer.role === "admin" || !!can?.includes("removeApps")) ? { appRemove: true as const } : {}),
     // Keys (keysOf), what the workspace's bots see of keys, and whether the owner's Bops takes their "key" act: part of

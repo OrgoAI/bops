@@ -1206,13 +1206,16 @@ export type MemberSaid = MemberWho & { ref?: string; noUse?: true };
  * A member as their turn goes by them (chat.ts TurnOptions.member): MemberSaid, and `role` "admin" when Bops Cloud or
  * the owner's Mac found them an Admin as it took what they said (cloud/protocol.ts TurnMember.role, member-acts.ts
  * adminOf). An Admin's turn has every bot at Write and Your Apps at Write, whatever Workspace.memberAccess keeps for
- * them. Never kept on a Message, a thread or a session (saidOf): a role is orgo-web's, asked afresh each time.
+ * them. `coOwner`: with it, the owner made them the same as themself here ("Same as owner" in Team: member-access.ts
+ * isCoOwner), so their yes is the owner's, paying included. Neither is ever kept on a Message, a thread or a session
+ * (saidOf): a role is orgo-web's, asked afresh each time.
  */
-export type MemberTurn = MemberSaid & { role?: "admin" };
+export type MemberTurn = MemberSaid & { role?: "admin"; coOwner?: true };
 /** What a member said goes down as (Message.member, a thread's reply, a session's): MemberTurn without its role. */
 export function saidOf(m: MemberTurn): MemberSaid {
   const said: MemberTurn = { ...m };
   delete said.role;
+  delete said.coOwner;
   return said;
 }
 /**

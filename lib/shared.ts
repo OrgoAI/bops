@@ -56,6 +56,12 @@ export type SharedOpen = SharedWorkspace & {
    */
   adminActs?: true;
   ownerOld?: true;
+  /**
+   * For an Admin the owner made the same as themself here ("Same as owner" in Team), once what that opens goes through
+   * (SharedWsSlice.coOwner): the window opens what's the owner's here, but deleting the workspace, handing it over, making
+   * someone the same as owner, and what's the owner's own (their Mac, phone, memory, keys for all their workspaces).
+   */
+  coOwner?: true;
   /** For an Admin: the owner's Bops publishes for them (SharedWsSlice.adminPublish), so Your Apps shows Publish. */
   adminPublish?: true;
   /**
@@ -237,6 +243,9 @@ export function saidName(m: { role: string; member?: { userId: string; name: str
   return who === null ? null : who === "you" ? "You" : who === "owner" ? "Owner" : who.name;
 }
 
+/** Whether the viewer is a co-owner of the shared workspace open, and what that opens goes through (SharedOpen.coOwner). False in their own. */
+export const coOwnerHere = (state: Viewing) => state.shared?.role === "admin" && state.shared.coOwner === true;
+
 /** Whether the viewer is an Admin of the shared workspace open whose acts the owner's Bops takes (SharedOpen.adminActs). */
 export const adminActs = (state: Viewing) => state.shared?.role === "admin" && state.shared.adminActs === true;
 
@@ -264,7 +273,7 @@ export const OWNER_OR_ADMIN_LINE = "Only the owner or an Admin can answer this."
 export const OWNER_UPDATE_LINE = "The owner's Bops needs an update before you can answer this.";
 /** An OK to give on the owner's own phone. */
 export const OWNER_PHONE_LINE = "Only the owner can approve this on their phone.";
-/** A payment at the screen: it spends the owner's money. */
+/** A payment at the screen: it spends the owner's money, so it's theirs, or a co-owner's (coOwnerHere). */
 export const OWNER_PAY_LINE = "Only the owner can pay.";
 /** A thread on the owner's Mac (threadOwnersOnly). */
 export const ON_MAC_LINE = "This runs on the owner's Mac. Only the owner can tell it more.";
@@ -325,11 +334,11 @@ export const answersAsk = (state: Parameters<typeof askAnswerer>[0], a: Paramete
 /**
  * Whether the viewer does a screen ask themselves: the owner always; an Admin of a shared workspace for a sign in, a code,
  * a captcha or a page error, when they have Write on the bot and its computer's screen is theirs to see and control
- * (computer.tsx SharedScreen). A payment stays the owner's: it spends the owner's money.
+ * (computer.tsx SharedScreen). A payment is the owner's and a co-owner's alone: it spends the owner's money.
  */
 export function screenAskMine(state: Viewing & { bots: readonly { id: string; runsOn?: string }[] }, botId: string, blocker: string): boolean {
   if (!state.shared) return true;
-  if (state.shared.role !== "admin" || blocker === "payment" || !canAct(state, [botId])) return false;
+  if (state.shared.role !== "admin" || (blocker === "payment" && !coOwnerHere(state)) || !canAct(state, [botId])) return false;
   const bot = state.bots.find((x) => x.id === botId);
   return !!bot && bot.runsOn !== "mac" && !!state.shared.screens?.includes(botId);
 }
@@ -337,13 +346,13 @@ export function screenAskMine(state: Viewing & { bots: readonly { id: string; ru
 /**
  * Who answers what a thread waits on (lib/asks.ts askKind: a sign in or check at its screen, its brain's sign in, a
  * failure, an OK on a phone, a safety OK, or its question), as askAnswerer: "you", or the line in place of its buttons.
- * A payment and an OK on the owner's phone are the owner's alone; a brain's sign in too (its key or plan is theirs); a
+ * A payment is the owner's and a co-owner's; an OK on the owner's phone the owner's alone; a brain's sign in too (its key or plan is theirs); a
  * thread on the owner's Mac takes nobody else's words; a check at the screen is an Admin's at the shared screen
  * (screenAskMine); the rest is a reply, for anyone with Write on its bot (and Use its computer where it runs on one).
  */
 export function threadAnswerer(state: Viewing & { bots: readonly { id: string; runsOn?: string }[] }, s: { botId: string; runsOn?: string; blocker?: string; app?: unknown }, kind?: string): Answerer {
   if (!state.shared) return "you";
-  if (s.blocker === "payment") return OWNER_PAY_LINE;
+  if (s.blocker === "payment" && !coOwnerHere(state)) return OWNER_PAY_LINE;
   if (kind === "elsewhere") return OWNER_PHONE_LINE;
   if (readOnly(state, [s.botId])) return readOnlyLine([s.botId], state.shared.levels);
   if (threadOwnersOnly(s, powerWho(state))) return ON_MAC_LINE;

@@ -1,6 +1,7 @@
 import "server-only";
 import { BOPS_TIERS, type BopsTier } from "@/cloud/protocol";
 import {
+  CO_OWNER_WORDS,
   ADMIN_WORDS,
   emailOf,
   KEYS_WORDS,
@@ -15,14 +16,14 @@ import {
   type Person,
   type SeatsError,
 } from "@/lib/members";
-import { accessKey, accessOf, cleanAccess, currentFor, fitComputer, inviteDefault, isAccessLevel, isComputerUse, timeOf, usesComputer, type MemberAccess, type MemberAccessMap } from "@/lib/member-access";
+import { accessKey, accessOf, cleanAccess, currentFor, fitComputer, inviteDefault, isAccessLevel, isComputerUse, isCoOwner, timeOf, usesComputer, type MemberAccess, type MemberAccessMap } from "@/lib/member-access";
 import { PEOPLE_CAPS } from "@/lib/plan-includes";
 import { MAIN_WORKSPACE, runnerKeyMade, workspaceOf } from "@/lib/types";
 import { trackServerEvent } from "./analytics";
 import { notePeopleIn } from "./apps-for-members";
 import { reachableFromComputers } from "./composio";
 import { computerToolOn } from "./computer-task";
-import { findBopsWorkspace, MEMBER_COMPUTER_ROUTE, MEMBER_KEYS_ROUTE, orgoMembers, type OrgoInvite, type OrgoMember } from "./orgo";
+import { findBopsWorkspace, MEMBER_CO_OWNER_ROUTE, MEMBER_COMPUTER_ROUTE, MEMBER_KEYS_ROUTE, orgoMembers, type OrgoInvite, type OrgoMember } from "./orgo";
 import { loadOrgoKey, orgoOrigin } from "./orgo-auth";
 import { cloudDoes } from "./cloud-caps";
 import { onRunner } from "./persist";
@@ -164,6 +165,9 @@ export function refusalOf(got: Got, { invite = false, email }: { invite?: boolea
   if (code === "PLAN_UNAVAILABLE") return no(503, "PLAN_UNAVAILABLE", WORDS.planUnavailableShort);
   if (code === "INVITE_RATE_LIMITED" || got.status === 429) return no(429, "INVITE_RATE_LIMITED", WORDS.rateLimited);
   if (got.status === 401) return !invite || said === "Invalid API key" ? no(401, "SIGNED_OUT", WORDS.rejected, { why: "rejected" }) : no(403, "NOT_OWNER", WORDS.notOwner);
+  // Someone the owner made the same as themself: made a Member or removed by the owner alone (or by themself).
+  // orgo-web gives the same code to someone who may not manage people at all: told apart by its words.
+  if (got.status === 403 && code === "OWNER_ONLY" && /co-owner/i.test(said)) return no(403, "OWNER_ONLY", CO_OWNER_WORDS.lowering);
   if (got.status === 403) return no(403, "NOT_OWNER", WORDS.notOwner);
   if (got.status === 400 && /already a member/i.test(said)) return no(409, "ALREADY_IN", WORDS.alreadyIn(email ?? "That person"));
   if (got.status === 400 && /invite yourself/i.test(said)) return no(400, "SELF", WORDS.self);
@@ -311,7 +315,7 @@ export function listOf(json: Record<string, unknown>, workspace: string, access:
       const shown: MemberAccess = typeof m.bopsComputerUse === "boolean" && m.role !== "admin" ? { ...kept, computer: m.bopsComputerUse ? "use" : "none" } : kept;
       // Keys as orgo-web keeps it, where its list says: an Admin's always on, whatever it says.
       const keys = m.role === "admin" ? true : typeof m.bopsKeys === "boolean" ? m.bopsKeys : undefined;
-      return { id, name: str(m.alt) ?? email ?? "Guest", ...(email ? { email } : {}), role: roleOf(m.role), guest: !email, access: levelsOf(shown), ...(keys !== undefined ? { keys } : {}) };
+      return { id, name: str(m.alt) ?? email ?? "Guest", ...(email ? { email } : {}), role: roleOf(m.role), guest: !email, access: levelsOf(shown), ...(keys !== undefined ? { keys } : {}), ...(isCoOwner(m.role, m.coOwner) ? { coOwner: true as const } : {}) };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
   const now = Date.now();
@@ -391,6 +395,8 @@ async function load(key: string, { fresh = false } = {}): Promise<Loaded> {
         invites,
         seats,
         ...(seatsError ? { seatsError } : {}),
+        // (Its list says what the caller may do there: `can.ownerPowers`, from an orgo-web that keeps co-owners.)
+        ...((got.json.can as { ownerPowers?: unknown } | null | undefined)?.ownerPowers === true ? { coOwners: true as const } : {}),
       },
     };
   }
@@ -588,6 +594,52 @@ async function changeKeys(body: { memberId?: unknown; keys?: unknown }): Promise
 }
 
 /**
+ * "Same as owner" on or off for an Admin, in orgo-web (MEMBER_CO_OWNER_ROUTE), with the owner's key: null once orgo-web
+ * took it (its answer says the value it now keeps is this one), else why not in the app's words. SESSION_REQUIRED: it takes
+ * this only from the owner signed in on orgo.ai, never from a key, so the words say where to change it.
+ */
+export async function coOwnerInOrgo(key: string, workspace: string, memberId: string, on: boolean): Promise<Answer | null> {
+  const got = (await orgoMembers.setCoOwner(key, workspace, memberId, on)) as Got;
+  const said = str(got?.json?.error) ?? "";
+  const code = str(got?.json?.code);
+  if (!got) return no(502, "CO_OWNER_UNCHANGED", CO_OWNER_WORDS.unreachable);
+  if (done(got)) {
+    const kept = got.json?.[MEMBER_CO_OWNER_ROUTE.field];
+    return kept === on ? null : typeof kept === "boolean" ? no(502, "CO_OWNER_UNCHANGED", CO_OWNER_WORDS.unchanged) : no(503, "CO_OWNER_NOT_READY", CO_OWNER_WORDS.notReady);
+  }
+  if (got.status === 401) return no(401, "SIGNED_OUT", WORDS.rejected, { why: "rejected" });
+  if (got.status === 403 && code === "SESSION_REQUIRED") return no(409, "SESSION_REQUIRED", CO_OWNER_WORDS.session);
+  if (got.status === 403) return no(403, "NOT_OWNER", CO_OWNER_WORDS.ownerOnly);
+  if (got.status === 404 && /member not found/i.test(said)) return no(404, "GONE", WORDS.gone);
+  if (got.status === 409 && code === "CO_OWNER_NEEDS_ADMIN") return no(409, "CO_OWNER_NEEDS_ADMIN", CO_OWNER_WORDS.needsAdmin);
+  if (got.status === 409 && code === "CO_OWNER_GUEST") return no(409, "CO_OWNER_GUEST", CO_OWNER_WORDS.guest);
+  // (An orgo-web from before it wants a role: 400.)
+  if (got.status === 400 || (got.status === 503 && code === "CO_OWNER_UNAVAILABLE")) return no(503, "CO_OWNER_NOT_READY", CO_OWNER_WORDS.notReady);
+  return no(502, "CO_OWNER_UNCHANGED", CO_OWNER_WORDS.unchanged);
+}
+
+/**
+ * PATCH /api/members {memberId, coOwner}: make an Admin the same as the owner here, or a plain Admin again (orgo-web keeps
+ * it: coOwnerInOrgo). The owner's own sheet alone, and on its own: nothing else rides along. Never someone who isn't an Admin.
+ */
+async function changeCoOwner(body: { memberId?: unknown; coOwner?: unknown }): Promise<Answer> {
+  const who = await signedIn();
+  if ("status" in who) return who;
+  const memberId = memberIdIn(body.memberId);
+  if (!memberId || typeof body.coOwner !== "boolean") return no(400, "BAD_REQUEST", WORDS.whatToSend);
+  const sheet = await sheetFor(who.key);
+  if ("status" in sheet) return sheet;
+  if (sheet.info.you.id === memberId) return no(400, "SELF", ACCESS_WORDS.yours);
+  const person = sheet.info.people.find((p) => p.id === memberId);
+  if (!person) return no(404, "GONE", WORDS.gone);
+  if (body.coOwner && person.role !== "admin") return no(409, "CO_OWNER_NEEDS_ADMIN", CO_OWNER_WORDS.needsAdmin);
+  if (body.coOwner && person.guest) return no(409, "CO_OWNER_GUEST", CO_OWNER_WORDS.guest);
+  const refused = await coOwnerInOrgo(who.key, sheet.workspace, memberId, body.coOwner);
+  if (refused) return refused;
+  return ok({ ok: true });
+}
+
+/**
  * The bots an invite still waiting gives (the team chart's Make it theirs, and its Undo), without sending it again:
  * kept by its email as the invite's, from when that access was first kept (member-access.ts currentFor), so it
  * counts only for the membership the invite begins. Only an invite Orgo lists as waiting now.
@@ -686,7 +738,10 @@ export async function invite(body: { email?: unknown; role?: unknown; access?: u
  * same). A role with a change to Use its computer is refused: the window sends them apart. {invite, access} (no memberId): an invite still
  * waiting gets these bots without being sent again (changeInviteAccess).
  */
-export async function changeAccess(body: { memberId?: unknown; role?: unknown; access?: unknown; invite?: unknown; keys?: unknown }): Promise<Answer> {
+export async function changeAccess(body: { memberId?: unknown; role?: unknown; access?: unknown; invite?: unknown; keys?: unknown; coOwner?: unknown }): Promise<Answer> {
+  // (Same as owner, on its own: changeCoOwner.)
+  if (body.coOwner !== undefined)
+    return body.role === undefined && body.access === undefined && body.invite === undefined && body.keys === undefined ? changeCoOwner(body) : no(400, "BAD_REQUEST", WORDS.whatToSend);
   // (A waiting invite: its bots, or its role, without sending it again: changeInviteAccess.)
   if (body.invite !== undefined && body.memberId === undefined) return changeInviteAccess(body);
   // (Keys, on its own: changeKeys.)

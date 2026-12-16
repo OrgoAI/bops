@@ -13,7 +13,7 @@ import { appCoders } from "@/lib/hosted-apps";
 import { appsShown } from "@/lib/apps-access";
 import { appsOwnShown } from "@/lib/apps-access";
 import { crmOpen } from "@/lib/crm-access";
-import { ANSWER_WAITS_LINE, REPLY_WAITS_LINE, askAnswerer, canAct, computerLine, isViewerOwn, ownerWho, readOnly, saidBy, saidName, screenAskMine, tellsThread, threadAnswerer, whereAnswerer, writesThread } from "@/lib/shared";
+import { ANSWER_WAITS_LINE, REPLY_WAITS_LINE, askAnswerer, canAct, computerLine, coOwnerHere, isViewerOwn, ownerWho, readOnly, saidBy, saidName, screenAskMine, tellsThread, threadAnswerer, whereAnswerer, writesThread } from "@/lib/shared";
 import { memberAct } from "./shared-act";
 import { MEMBER_STOP_MAX } from "@/cloud/protocol";
 import { CrmNote } from "./crm";
@@ -480,18 +480,19 @@ export function ChatView({
   const [saving, setSaving] = useState<{ botId: string; chatId: string } | null>(null);
   // Stable, so the dialog's own timers aren't reset by every state poll.
   const closeSaving = useCallback(() => setSaving(null), []);
+  const mayDelete = !state.shared || coOwnerHere(state);
   const rowProps = (m: Message) => ({
     replyCount: replyCount.get(m.id) ?? 0,
     root: m.replyTo ? messages.find((x) => x.id === m.replyTo) : undefined,
     onReply: () => startReply(m),
     onOpenReplies: () => setRepliesOpen(m.replyTo ?? m.id),
     onShowMac,
-    // A shared workspace's messages are its owner's: never deleted from here.
-    onDelete: state.shared ? undefined : () => deletes.remove(m.chatId, [m], { mine: saidBy(m, state) === "you" }),
+    // A shared workspace's messages are its owner's, and a co-owner's, to delete (mayDelete).
+    onDelete: !mayDelete ? undefined : () => deletes.remove(m.chatId, [m], { mine: saidBy(m, state) === "you" }),
   });
   // Select messages (the chat's menu): the ones picked, in this chat only; Esc leaves it.
   const [selecting, setSelecting] = useState<{ chat: string; ids: string[] } | null>(null);
-  const ticking = selecting?.chat === c.id && !state.shared ? selecting : null;
+  const ticking = selecting?.chat === c.id && mayDelete ? selecting : null;
   const ticked = useMemo(() => new Set(ticking?.ids ?? []), [ticking]);
   const tick = (id: string) => setSelecting((x) => (x && x.chat === c.id ? { ...x, ids: x.ids.includes(id) ? x.ids.filter((y) => y !== id) : [...x.ids, id] } : x));
   useEffect(() => {
@@ -507,8 +508,8 @@ export function ChatView({
   }, [ticking]);
   // Delete all messages (the chat's menu), asked in place of the message box first.
   const [clearing, setClearing] = useState<string | null>(null);
-  const askingClear = clearing === c.id && !state.shared && messages.length > 0;
-  const keptDays = privacyOf(state).deletedDays;
+  const askingClear = clearing === c.id && mayDelete && messages.length > 0;
+  const keptDays = state.shared ? 0 : privacyOf(state).deletedDays;
   const repliedAfterUser = messages.slice(lastUserIdx + 1).some((m) => m.role === "bot");
   // Compact (the chat's menu): every message up to now into the chat's summary, and its bots read it afresh from here
   // (lib/server/chat-summary.ts). The owner's, and in a shared workspace a member's with Write on every bot in it, as
@@ -825,8 +826,8 @@ export function ChatView({
       <div className="absolute right-5 top-[18px] z-10 flex items-center gap-2">
         {/* The chat's own menu (a bot's chat, like Call): Save as skill rereads this chat for how the bot did a job.
             Neither in a shared workspace: its bots are the owner's to call and teach. */}
-        {/* A group's has Compact, Select messages and Delete all messages only. A shared workspace's, Compact alone, for a member with Write. */}
-        {(solo ? !call : messages.length > 0) && (!state.shared || mayCompact) && (
+        {/* A group's has Compact, Select messages and Delete all messages only. A shared workspace's, Compact alone, for a member with Write, and the deletes for a co-owner. */}
+        {(solo ? !call : messages.length > 0) && (!state.shared || mayCompact || mayDelete) && (
           <MoreMenu
             key={c.id}
             label="More"
@@ -834,7 +835,7 @@ export function ChatView({
             items={[
               ...(solo && !state.shared ? [{ label: "Save as skill", icon: <SkillIcon />, onClick: () => setSaving({ botId: solo.id, chatId: c.id }) }] : []),
               ...(mayCompact ? [{ label: "Compact", icon: <CompactIcon />, off: compactOff ?? undefined, onClick: () => void compact() }] : []),
-              ...(messages.length && !state.shared
+              ...(messages.length && mayDelete
                 ? [
                     { label: "Select messages", icon: <SelectIcon />, onClick: () => (setClearing(null), setSelecting({ chat: c.id, ids: [] })) },
                     { label: "Delete all messages", icon: <TrashIcon />, danger: true, onClick: () => (setSelecting(null), setClearing(c.id)) },
@@ -1537,7 +1538,7 @@ type RowProps = {
   root?: Message;
   onReply: () => void;
   onOpenReplies: () => void;
-  /** Delete it (its hover actions, its menu): to Recently deleted, with a line offering Undo (message-deletes.tsx). None in a shared workspace. */
+  /** Delete it (its hover actions, its menu): to Recently deleted, with a line offering Undo (message-deletes.tsx). In a shared workspace, a co-owner's alone. */
   onDelete?: () => void;
   /** Drawn inside the replies view: no quote or count, they'd say what's already on screen. */
   inReplies?: boolean;
@@ -1634,8 +1635,8 @@ function MessageRow({ m, state, showSender, continued, sessionById, chipIds, onO
     onPointerUp: () => press.current && clearTimeout(press.current),
     onPointerLeave: () => press.current && clearTimeout(press.current),
   };
-  // A shared workspace's messages are the owner's: read and copied, never reacted to or deleted here; replied to
-  // only where the viewer has Write on every bot in the chat (canAct).
+  // A shared workspace's messages are the owner's: read and copied, never reacted to here, deleted only by a co-owner
+  // (`onDelete`: none for anyone else); replied to only where the viewer has Write on every bot in the chat (canAct).
   const ro = !!state.shared;
   const writes = canAct(state, state.chats.find((x) => x.id === m.chatId)?.botIds ?? []);
   // The user's own words go out on the right. In a workspace shared with them the owner's come in on the left,
@@ -1713,7 +1714,7 @@ function MessageRow({ m, state, showSender, continued, sessionById, chipIds, onO
         )}
       </button>
       {/* Delete: to Recently deleted, no question asked; its line in place offers Undo (message-deletes.tsx). */}
-      {!ro && onDelete && (
+      {onDelete && (
         <button onClick={onDelete} aria-label="Delete" title="Delete" className="flex size-6 items-center justify-center rounded-md text-[#9A9A98] hover:bg-[#FEF3F2] hover:text-[#B42318]">
           <TrashIcon />
         </button>
@@ -1753,7 +1754,7 @@ function MessageRow({ m, state, showSender, continued, sessionById, chipIds, onO
         </svg>
         Copy
       </button>
-      {!ro && onDelete && (
+      {onDelete && (
       <button
         onClick={() => {
           close();

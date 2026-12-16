@@ -1,5 +1,5 @@
-import { ADMIN_ONLY, CLOUD_ACT_MS, isAppAct, MEMBER_ACT_MS, MEMBER_APPS_READ_ONLY, MEMBER_MAX_PERSONA, MEMBER_MAX_TEXT, MEMBER_NO_COMPUTER, MEMBER_NO_KEYS, MEMBER_OWNER_ONLY, MEMBER_READ_ONLY, NOT_WAITING, OWNER_BOPS_OLD, PERSONA_CHANGED, STORED_ACT_MS, type MemberAct, type MemberAppAct, type SharedWsState, type SharedWsUnchanged } from "@/cloud/protocol";
-import { askOwnersOnly, cleanPowers, threadOwnersOnly, type Power } from "@/lib/member-access";
+import { ADMIN_ONLY, CLOUD_ACT_MS, isAppAct, isCoOwnerAppAct, MEMBER_ACT_MS, MEMBER_APPS_READ_ONLY, MEMBER_MAX_PERSONA, MEMBER_MAX_TEXT, MEMBER_NO_COMPUTER, MEMBER_NO_KEYS, MEMBER_OWNER_ONLY, MEMBER_READ_ONLY, NOT_WAITING, OWNER_BOPS_OLD, PERSONA_CHANGED, STORED_ACT_MS, type MemberAct, type MemberAppAct, type SharedWsState, type SharedWsUnchanged } from "@/cloud/protocol";
+import { askOwnersOnly, cleanPowers, isCoOwner, OWNER_HERE_LINE, threadOwnersOnly, type Power } from "@/lib/member-access";
 import { duePings } from "@/lib/pings";
 import { ADMIN_LINE, APP_WORK_LINE, KEYS_GIVEN_LINE, OWNER_UPDATE_LINE, ownerCall, ownerCredit, ownerVoice, sharedWsId, type SharedOpen, type SharedWorkspace } from "@/lib/shared";
 import { COMPACTED, keptPersona, pairChatId, workBot, workspaceOf, type AppApproval, type AppState, type Bot, type Chat, type MemberSaid, type MemberSend, type Message, type Routine, type Session, type ThreadReply, type Watch, type Workspace } from "@/lib/types";
@@ -332,6 +332,8 @@ export class SharedCopy {
       }
       if (!apps?.list.some((x) => x.name === act.app)) return { status: 404, error: "No such app." };
       if (apps.level !== "write") return { status: 403, error: "You can see these apps. Ask the owner for Write to change them.", code: MEMBER_APPS_READ_ONLY };
+      // Its Preview's password, its variables used now, the whole app put back: the owner's, and a co-owner's here.
+      if (isCoOwnerAppAct(act) && !isCoOwner(c.open.role, c.data.state.coOwner)) return { status: 403, error: OWNER_HERE_LINE, code: MEMBER_OWNER_ONLY };
       return null;
     }
     const bots = botsOfAct(c.data, act);
@@ -745,6 +747,8 @@ export function viewState(own: AppState, open: SharedOpen, data: SharedWsState, 
       ...(s.adminActs ? { adminActs: true as const } : {}),
       ...(s.ownerOld && open.role === "admin" ? { ownerOld: true as const } : {}),
       ...(s.adminPublish && open.role === "admin" ? { adminPublish: true as const } : {}),
+      // The owner made them the same as themself here, and what that opens goes through (cloud/ws-slice.ts sharedSlice).
+      ...(s.coOwner && open.role === "admin" ? { coOwner: true as const } : {}),
       // Its apps' GitHub production, at Your Apps Write, for whoever has the power of Publish (cloud/ws-slice.ts sharedSlice).
       ...(s.appGithub && s.apps?.level === "write" ? { appGithub: true as const } : {}),
       // At Your Apps Write: the kinds its apps' own computers do now (a workspace where everything goes through the cloud),

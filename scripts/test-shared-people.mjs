@@ -309,6 +309,21 @@ await check("the workspace's name (orgo-web, which every Bops follows) and where
   assert.equal((await call(W, "POST", { botId: "max" })).status, 200);
 });
 
+await check("Same as owner is never given from a shared workspace's sheet, a co-owner's own included: refused before Orgo is asked; the sheet says who is one", async () => {
+  caps(["roles", "admin_powers", "keys"]);
+  fresh();
+  replies[`GET ${membersPath}`] = () => json(200, { members: MEMBERS.map((m) => (m.id === "u-ada" ? { ...m, coOwner: true } : m)), invites: INVITES, seats: SEATS, can: { managePeople: true, ownerPowers: true } });
+  const read = await people("GET");
+  assert.deepEqual(read.body.people.filter((p) => p.coOwner).map((p) => p.id), ["u-ada"]);
+  assert.equal(read.body.coOwners, undefined, "no switch on this sheet");
+  fresh();
+  for (const coOwner of [true, false]) {
+    const no = await people("PATCH", { memberId: "u-bo", coOwner });
+    assert.deepEqual([no.status, no.body.code, no.body.error], [403, "NOT_OWNER", M.CO_OWNER_WORDS.ownerOnly]);
+  }
+  assert.ok(!calls.some((c) => c.method === "PATCH"), "never sent");
+});
+
 await check("an Admin gives a Member Keys, or takes it away, in orgo-web with their own key, then reads the copy again; never an Admin's, the owner's or their own; refusals in the sheet's words", async () => {
   caps(["roles", "admin_powers", "keys"]);
   fresh();

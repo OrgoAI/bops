@@ -661,8 +661,12 @@ export async function findBopsWorkspace(key: string, { fresh = false, wsId }: { 
  * A member as orgo-web lists them (`joined_at`: when their membership began, from an orgo-web that sends it;
  * `bopsComputerUse`: their Use its computer, told to the owner alone, from an orgo-web that keeps it: MEMBER_COMPUTER_ROUTE).
  */
-/** `bopsKeys`: their Keys (MEMBER_KEYS_ROUTE), told to the owner and Admins, from an orgo-web that keeps it. */
-export type OrgoMember = { id?: unknown; alt?: unknown; role?: unknown; email?: unknown; joined_at?: unknown; bopsComputerUse?: unknown; bopsKeys?: unknown };
+/**
+ * `bopsKeys`: their Keys (MEMBER_KEYS_ROUTE), told to the owner and Admins, from an orgo-web that keeps it. `coOwner`: true
+ * on an Admin the owner made the same as themself (MEMBER_CO_OWNER_ROUTE), told to whoever reads the list, a computer's own
+ * key too; left out for anyone else, and by an orgo-web from before it.
+ */
+export type OrgoMember = { id?: unknown; alt?: unknown; role?: unknown; email?: unknown; joined_at?: unknown; bopsComputerUse?: unknown; bopsKeys?: unknown; coOwner?: unknown };
 /** An invite as orgo-web lists it (the token only for the owner; the times from an orgo-web that sends them). */
 export type OrgoInvite = { email?: unknown; role?: unknown; status?: unknown; token?: unknown; created_at?: unknown; expires_at?: unknown; expired?: unknown };
 
@@ -676,6 +680,13 @@ export type OrgoInvite = { email?: unknown; role?: unknown; status?: unknown; to
  * and Bops Cloud reads the caller's from bops-role (cloud/protocol.ts WsAccess.computerUse).
  */
 export const MEMBER_COMPUTER_ROUTE = { method: "PATCH", path: "/api/workspaces/{projectId}/members", field: "bopsComputerUse" } as const;
+/**
+ * orgo-web's route that makes an Admin a co-owner of the workspace, or a plain Admin again ("Same as owner" in Team:
+ * member-access.ts isCoOwner): its members route, as for a role, on its own. PATCH {memberId, coOwner: boolean} answers
+ * {success, coOwner}; the true owner's alone (403 OWNER_ONLY for anyone else, a co-owner too). An orgo-web that takes it
+ * only from the owner signed in on orgo.ai answers the owner's key 403 SESSION_REQUIRED (lib/server/members.ts coOwnerInOrgo).
+ */
+export const MEMBER_CO_OWNER_ROUTE = { method: "PATCH", path: "/api/workspaces/{projectId}/members", field: "coOwner" } as const;
 
 /**
  * orgo-web's route for a member's Keys (project_members.bops_keys: they manage the workspace's own keys and pick which
@@ -723,6 +734,12 @@ export const orgoMembers = {
     callOrgo<Record<string, unknown>>(key, MEMBER_KEYS_ROUTE.path.replace("{projectId}", encodeURIComponent(workspace)), {
       method: MEMBER_KEYS_ROUTE.method,
       body: { memberId, [MEMBER_KEYS_ROUTE.field]: on },
+    }),
+  /** "Same as owner" for an Admin, on or off (MEMBER_CO_OWNER_ROUTE): orgo-web keeps it, and Bops Cloud and the owner's Bops go by it. */
+  setCoOwner: (key: string, workspace: string, memberId: string, on: boolean) =>
+    callOrgo<Record<string, unknown>>(key, MEMBER_CO_OWNER_ROUTE.path.replace("{projectId}", encodeURIComponent(workspace)), {
+      method: MEMBER_CO_OWNER_ROUTE.method,
+      body: { memberId, [MEMBER_CO_OWNER_ROUTE.field]: on },
     }),
   /** Use its computer for a member, on or off (MEMBER_COMPUTER_ROUTE): orgo-web keeps it and goes by it. */
   setComputer: (key: string, workspace: string, memberId: string, use: boolean) =>

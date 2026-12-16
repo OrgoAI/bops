@@ -948,12 +948,14 @@ export type MemberAppAct = {
   key: string;
   userId: string;
   name: string;
-  act: "deploy" | "rollback" | "settings" | "domain" | "github" | "githubLink" | "githubPull" | "remove" | "removeSite" | "removeLeftOver" | "deleteCode";
+  act: "deploy" | "rollback" | "settings" | "domain" | "github" | "githubLink" | "githubPull" | "remove" | "removeSite" | "removeLeftOver" | "deleteCode" | "password" | "restore" | "reapply";
   site?: string;
   domain?: string;
   /** A "removeLeftOver": the left over's name (AppForMembers.leftOver). */
   leftOver?: string;
   env?: "prod";
+  /** A "password": "new", "on" or "off"; a "restore": the changeset it was put back to. */
+  to?: string;
   ok: boolean;
   going?: true;
   said?: string;

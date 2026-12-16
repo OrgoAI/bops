@@ -5,6 +5,7 @@ import { sendsThroughCloud, sendThroughCloud } from "@/lib/server/cloud-chat";
 import { uploadPath } from "@/lib/server/uploads";
 import { addedFile } from "@/lib/server/bot-files";
 import { clearChat, deletePicked, removeMessages, type Removed } from "@/lib/server/remove";
+import { relayChange } from "@/lib/server/change-relay";
 import { sharedOpen } from "@/lib/server/shared";
 import { chat, getState, react } from "@/lib/server/store";
 import type { Tapback } from "@/lib/types";
@@ -64,11 +65,14 @@ const MAX_IDS = 5000;
  * the ones picked in this chat, all at once, or { all: true } every message in this chat (the chat stays). One
  * copy of them under Recently deleted when the user keeps one. Answers how many went, the copy's id to restore
  * them from (POST /api/privacy { restore }; null: none was kept), and how many of them it doesn't hold, as they
- * were kept between us (`between`). Never while a workspace shared with the user is open: its messages are its owner's.
+ * were kept between us (`between`). Never while a workspace shared with the user is open: its messages are its owner's, and
+ * a co-owner's there to delete too, through the owner's side (change-relay.ts, then answered { ok, sent }).
  */
 export async function DELETE(request: Request, ctx: RouteContext<"/api/chats/[chatId]/messages">) {
   const unready = notReady();
   if (unready) return unready;
+  const relayed = await relayChange(request);
+  if (relayed) return relayed;
   if (sharedOpen()) return Response.json({ error: "In a shared workspace, only its owner deletes messages." }, { status: 403 });
   const body = (await request.json().catch(() => ({}))) as { id?: unknown; ids?: unknown; all?: unknown };
   let r: Removed;

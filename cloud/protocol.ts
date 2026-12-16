@@ -737,7 +737,12 @@ export const WS_ROLES: readonly WsRole[] = ["owner", "admin", "member"];
  * link's guest whatever their role. Bops Cloud goes by it when it's there; an orgo-web from before sends none, and then an
  * Admin has Keys and a Member doesn't (cloud/member-access.ts holdsKeys).
  */
-export type WsAccess = { role: WsRole; ownerUserId: string; bopsWsId: string | null; name: string; joinedAt?: number; computerUse?: boolean; ownerEmail?: string; keys?: boolean };
+/**
+ * `coOwner`: the owner made this Admin the same as themself in this one workspace ("Same as owner" in Team; orgo-web keeps
+ * it, only the owner sets it): what the owner may do there, they may, but delete it, hand it over or make a co-owner
+ * (cloud/member-access.ts OWNER_ALWAYS). Only ever beside role "admin"; from an orgo-web before it, none.
+ */
+export type WsAccess = { role: WsRole; ownerUserId: string; bopsWsId: string | null; name: string; joinedAt?: number; computerUse?: boolean; ownerEmail?: string; keys?: boolean; coOwner?: true };
 /** The code a project with no Bops workspace of its own is refused with (one "bops" project would show every workspace). */
 export const WS_NOT_SHAREABLE = "not_shareable";
 
@@ -797,6 +802,12 @@ export type SharedWsSlice = {
    */
   adminActs?: true;
   ownerOld?: true;
+  /**
+   * For a co-owner alone (WsAccess.coOwner), once what they may do goes through: everything here goes through the cloud
+   * (cloud/turns.ts allCloud), or the owner's last Mac is at CO_OWNER_MIN_VERSION. Their window then opens what only the
+   * owner's had (cloud/member-access.ts CoOwnerPower). Part of the fingerprint.
+   */
+  coOwner?: true;
   /**
    * For an Admin alone, from a Bops Cloud that passes it: the owner's Bops is new enough to publish for them
    * (ADMIN_PUBLISH_MIN_VERSION), so their Your Apps shows Publish (MemberAppAct env "prod"). Part of the fingerprint.
@@ -976,7 +987,7 @@ export type SharedApp = {
    * "githubLink", "githubPull") only to a viewer whose Bops is at GITHUB_ACTS_MIN_VERSION: `going` while the app's
    * computer works on it (Bops Cloud keeps how it went in its place: cloud/turns.ts finish).
    */
-  acts?: { key: string; userId: string; name: string; act: MemberAppAct["act"]; site?: string; domain?: string; leftOver?: string; env?: "prod"; ok: boolean; going?: true; said?: string; at: number }[];
+  acts?: { key: string; userId: string; name: string; act: MemberAppAct["act"]; site?: string; domain?: string; leftOver?: string; env?: "prod"; to?: string; ok: boolean; going?: true; said?: string; at: number }[];
 };
 
 /**
@@ -1112,7 +1123,23 @@ export type MemberAppAct =
   | { act: "settings"; app: string; site?: string; port?: number; install?: string; build?: string; start?: string; health?: string }
   | { act: "domain"; app: string; site?: string; zone: string; subdomain?: string }
   | MemberRemoveAct
-  | MemberGithubAct;
+  | MemberGithubAct
+  | CoOwnerAppAct;
+/**
+ * What the owner does to an app, and a co-owner does too (SharedWsSlice.coOwner, WsAccess.coOwner), never an Admin
+ * (MEMBER_OWNER_ONLY). "password": a site's Preview password made new, or turned on or off; the password itself is in no
+ * act, job, row or chat: the Bops that sets it shares it with Bops Cloud as every set is (cloud/preview-passwords.ts).
+ * "restore": the whole app put back as it was at changeset `to`, as a new changeset. "reapply": what Published serves
+ * built again, so its variables as they are now apply. Where everything goes through the cloud the app's own computer does
+ * them as a job, with a runner at CO_OWNER_MIN_VERSION; else the owner's Mac, from that version on (OWNER_BOPS_OLD).
+ */
+export type CoOwnerAppAct =
+  | { act: "password"; app: string; site?: string; to: "new" | "on" | "off" }
+  | { act: "restore"; app: string; to: string; site?: undefined }
+  | { act: "reapply"; app: string; site?: string };
+/** The kinds of CoOwnerAppAct, its job's too (TurnJob). */
+export const CO_OWNER_APP_KINDS = ["password", "restore", "reapply"] as const satisfies readonly CoOwnerAppAct["act"][];
+export const isCoOwnerAppAct = <T extends { act: string }>(a: T): a is Extract<T, { act: CoOwnerAppAct["act"] }> => (CO_OWNER_APP_KINDS as readonly string[]).includes(a.act);
 /**
  * Taking an app, or some of it, off the web (SharedWsSlice.appRemove): an Admin's always, a Member's with Remove apps on in
  * Team (cloud/member-access.ts Power "removeApps"), else ADMIN_ONLY (REMOVE_APPS_LINE). "remove": the app, its sites and
@@ -1151,7 +1178,7 @@ export type MemberGithubAct =
 /** Where an app publishes on GitHub (lib/hosted-apps.ts GithubMirror without its point, spelled out: this file imports nothing). */
 export type GithubSetting = { repo: string; branch: string; path: string; keep?: string[]; dispatch?: { workflow: string; inputs?: Record<string, string> } };
 export const isAppAct = (a: { act: string }): a is MemberAppAct =>
-  a.act === "deploy" || a.act === "rollback" || a.act === "settings" || a.act === "domain" || isRemoveAct(a) || a.act === "deleteCode" || isGithubAct(a);
+  a.act === "deploy" || a.act === "rollback" || a.act === "settings" || a.act === "domain" || isRemoveAct(a) || a.act === "deleteCode" || isGithubAct(a) || isCoOwnerAppAct(a);
 /** A member's act that takes an app, a site or a left over off the web (not "deleteCode", which is an Admin's alone). */
 export const isRemoveAct = (a: { act: string }): a is Extract<MemberRemoveAct, { act: "remove" | "removeSite" | "removeLeftOver" }> =>
   a.act === "remove" || a.act === "removeSite" || a.act === "removeLeftOver";
@@ -1206,6 +1233,8 @@ export type MemberActPayload = {
   stored?: true;
   messageId?: string;
   role?: "admin";
+  /** With `role`: orgo-web said they're a co-owner just now (WsAccess.coOwner). A Mac before CO_OWNER_MIN_VERSION ignores it. */
+  coOwner?: true;
   /** Bops Cloud found they have Keys (cloud/member-access.ts holdsKeys, as orgo-web said it just now) as it took the act: what the owner's Mac goes by. */
   keys?: true;
 };
@@ -1403,7 +1432,7 @@ export const CLOUD_CHAT_MIN_VERSION = "0.0.36";
  * | Constant | Value | Reads | When older |
  * |---|---|---|---|
  * | CLOUD_ALL_MIN_VERSION | 0.0.54 | the owner's last Mac | as today |
- * | CLOUD_SELF_MIN_VERSION | 0.0.55 | the owner's last Mac (cloudSelf, the keeper, recordRunner, cloudDoes) | exactly today: no keeper answers, no cloud records, an empty cloudDoes, nothing of this round |
+ * | CLOUD_SELF_MIN_VERSION | 0.0.56 | the owner's last Mac (cloudSelf, the keeper, recordRunner, cloudDoes) | exactly today: no keeper answers, no cloud records, an empty cloudDoes, nothing of this round |
  * | TOOLS_ON_RUNNER_MIN_VERSION | 0.0.56 | the claim and resume header; every runner of a workspace (cloudDoes.watches) | no tools, as today; the Mac looks at watches |
  * | CLOUD_OWN_MIN_VERSION | 0.0.56 | the caller's own version (owner presses); runnerVersionOf and the claim's min_version for reapply, restore, Published settings, pictures | the owner's Bops does it as today (OWN_NOT_YET); the old runner words |
  * | CLOUD_OUTSIDE_MIN_VERSION | 0.0.57 | every runner of a workspace (cloudDoes.routines) | routines as today |
@@ -1447,7 +1476,14 @@ export const CLOUD_ALL_MIN_VERSION = "0.0.54";
  * | recordRunner, keeperLive, the keeper's answer (POST /v1/runner/keeper) | the owner's last Mac (turns.ts macNewEnough) | nothing written, no keeper answers, today's words exactly |
  * | cloudDoes and the other new paths of this round (turns.ts cloudSelf) | the owner's last Mac | today's behavior exactly, an empty cloudDoes |
  */
-export const CLOUD_SELF_MIN_VERSION = "0.0.55";
+export const CLOUD_SELF_MIN_VERSION = "0.0.56";
+/**
+ * The first Bops that knows a co-owner (WsAccess.coOwner): an owner's Mac that does for them what it did only for the owner
+ * (lib/server/change-acts.ts, member-acts.ts), a runner that restores an app for someone (TurnJob "restore") and whose bots
+ * take a co-owner's yes as the owner's, and a viewer's window that shows it. Where everything goes through the cloud, Bops
+ * Cloud does it whatever the owner's Mac is at. Set to the release that carries it.
+ */
+export const CO_OWNER_MIN_VERSION = "0.0.55";
 /**
  * What Bops Cloud does for a workspace now, part by part (lib/types.ts Workspace.cloudDoes): each part is set only while
  * Bops Cloud does it there, and a Mac or runner from CLOUD_SELF_MIN_VERSION on leaves that part to it. Only Bops Cloud
@@ -1518,13 +1554,15 @@ export type RunnerCancelEvent = { id: string };
  * the chat). A runner from before the GitHub jobs reads its message, a note of Bops', and answers nothing; one from
  * before CLOUD_ALL_MIN_VERSION is refused any other kind as it claims it (410, note "oldRunner").
  */
-export type TurnMember = { userId: string; email?: string; name: string; ref: string; joinedAt?: number; projectId?: string; computerUse?: boolean; role?: "admin"; job?: TurnJob };
+/** `coOwner`: with `role`, orgo-web said they're a co-owner (WsAccess.coOwner): the bot takes their yes as the owner's. A runner before CO_OWNER_MIN_VERSION ignores it. */
+export type TurnMember = { userId: string; email?: string; name: string; ref: string; joinedAt?: number; projectId?: string; computerUse?: boolean; role?: "admin"; coOwner?: true; job?: TurnJob };
 /**
  * A job owed to a computer's runner, as a turn (TurnMember.job). An app's: its GitHub production (MemberGithubAct
  * "githubLink" or "githubPull"), a deploy, a rollback, its settings, a domain (MemberAppAct's, done on the app's own
  * computer), removing it (`repo`: its code in Ingot too), one of its sites, or a left over its computer has (`leftOver`:
- * its Orgo project, by name, which Bops never deploys to). A chat's: compactChat, which has no app (jobApp null). Each
- * runner from CLOUD_ALL_MIN_VERSION on knows every kind here; one it can't do yet it says so plainly and does nothing.
+ * its Orgo project, by name, which Bops never deploys to), or what a co-owner does as the owner (CoOwnerAppAct). A chat's:
+ * compactChat, which has no app (jobApp null). Each runner from CLOUD_ALL_MIN_VERSION on knows every kind here, but for a
+ * co-owner's (CO_OWNER_MIN_VERSION: jobMinVersion); one it can't do yet it says so plainly and does nothing.
  */
 export type TurnJob =
   | { act: "githubLink" | "githubPull"; app: string }
@@ -1535,6 +1573,9 @@ export type TurnJob =
   | { act: "remove"; app: string; repo?: true }
   | { act: "removeSite"; app: string; site: string }
   | { act: "removeLeftOver"; app: string; leftOver: string }
+  | { act: "password"; app: string; site?: string; to: "new" | "on" | "off" }
+  | { act: "restore"; app: string; to: string }
+  | { act: "reapply"; app: string; site?: string }
   | { act: "compactChat" };
 /** A job about an app (every kind but compactChat), as cloud/turns.ts takeAppJob owes it. */
 export type AppJob = Exclude<TurnJob, { act: "compactChat" }>;
@@ -1544,9 +1585,11 @@ export type GithubJob = Extract<TurnJob, { act: "githubLink" | "githubPull" }>;
 export type RemoveJob = Extract<TurnJob, { act: "remove" | "removeSite" | "removeLeftOver" }>;
 /** A job an app's own computer does for a member's act in Your Apps (all but the GitHub kinds, which their own gates keep: SharedWsSlice.appJobs). */
 export type AppJobKind = Exclude<AppJob["act"], GithubJob["act"]>;
-export const APP_ACT_JOBS = ["deploy", "rollback", "settings", "domain", "remove", "removeSite", "removeLeftOver"] as const satisfies readonly AppJobKind[];
+export const APP_ACT_JOBS = ["deploy", "rollback", "settings", "domain", "remove", "removeSite", "removeLeftOver", "password", "restore", "reapply"] as const satisfies readonly AppJobKind[];
 /** Every kind of job that's about an app (all but compactChat). */
-export const APP_JOB_KINDS = ["githubLink", "githubPull", "deploy", "rollback", "settings", "domain", "remove", "removeSite", "removeLeftOver"] as const satisfies readonly AppJob["act"][];
+export const APP_JOB_KINDS = ["githubLink", "githubPull", "deploy", "rollback", "settings", "domain", "remove", "removeSite", "removeLeftOver", "password", "restore", "reapply"] as const satisfies readonly AppJob["act"][];
+/** The least Bops a computer's runner must run to do a job of this kind. */
+export const jobMinVersion = (j: { act: string }): string => (isGithubJob(j) ? GITHUB_ACTS_MIN_VERSION : isCoOwnerAppAct(j) ? CO_OWNER_MIN_VERSION : CLOUD_ALL_MIN_VERSION);
 export const isGithubJob = (j: { act: string }): j is GithubJob => j.act === "githubLink" || j.act === "githubPull";
 export const isRemoveJob = (j: { act: string }): j is RemoveJob => j.act === "remove" || j.act === "removeSite" || j.act === "removeLeftOver";
 /** The app a job is about, or null for one that has none (compactChat). */

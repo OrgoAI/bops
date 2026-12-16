@@ -4,14 +4,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import { canWatch, hub, LiveHub, liveScope, messagesWritten, scoped, stateWritten, type LiveSub } from "../live.ts";
-import { accessSummary, adminMay, appsLevelOf, appsSummary, cleanAccess, cleanName, currentFor, inviteDefault, levelOf, MAX_ACCESS_BOTS, ownerOnlyAsk, powersOf, sameAccess, withEntry, writesChat, type MemberAccess, type MemberAccessMap } from "../member-access.ts";
+import { accessSummary, adminMay, appsLevelOf, appsSummary, cleanAccess, cleanName, CO_OWNER_POWERS, currentFor, inviteDefault, isCoOwner, levelOf, missingPower, OWNER_ALWAYS, OWNER_HERE_LINE, ownerHere, POWERS, MAX_ACCESS_BOTS, ownerOnlyAsk, powersOf, sameAccess, withEntry, writesChat, type MemberAccess, type MemberAccessMap } from "../member-access.ts";
 import { accessFor, adminGate, appsTouchedFor, cleanAct, githubWhy, GITHUB_NOT_LINKED, GITHUB_NOT_SET, memberStreams, membersChanged, NO_MS, resetMembers, ROLE_MS, UNSURE_LOOKS, viewerOf, watchable } from "../members.ts";
 import { CHANGES_MIN_VERSION, checkChange, cleanChange, THIS_WS } from "../change-routes.ts";
 import type { WakeRefusal } from "../turns.ts";
 import { closeDb, query } from "../db.ts";
 import { deviceIdOf } from "../device.ts";
 import { prepareDb } from "./core-fakes.ts";
-import { ADMIN_POWERS_MIN_VERSION, CLOUD_ALL_MIN_VERSION, DELETE_CODE_MS, GITHUB_ACTS_MIN_VERSION, GITHUB_KEY_LINE, KEYS_MIN_VERSION, MEMBER_FILES_MIN_VERSION, MEMBER_ACT_MS, MEMBER_MAX_TEXT, MEMBER_STOP_MAX, STORED_ACT_MS, type MemberActPayload, type MemberAppAct, type WsAccess } from "../protocol.ts";
+import { ADMIN_POWERS_MIN_VERSION, CLOUD_ALL_MIN_VERSION, CO_OWNER_MIN_VERSION, DELETE_CODE_MS, GITHUB_ACTS_MIN_VERSION, GITHUB_KEY_LINE, KEYS_MIN_VERSION, MEMBER_FILES_MIN_VERSION, MEMBER_ACT_MS, MEMBER_MAX_TEXT, MEMBER_STOP_MAX, STORED_ACT_MS, type MemberActPayload, type MemberAppAct, type WsAccess } from "../protocol.ts";
 import { groupKeyOf, roomKeyOf } from "../group-key.ts";
 import { appBotsFor, appThreadsFor, appThreadsOf, botsOf, chatIdsOf, computerUseOf, handedByOthers, keyNamesOf, keysOf, OWNER_VIEW, ownerAppsOpen, pairChatsOf, sharedHash, sharedMessage, sharedMessages, sharedSlice, sliceOf, viewerAccess, type SliceViewer } from "../ws-slice.ts";
 
@@ -1334,7 +1334,7 @@ const dropped: string[] = [];
 /** Each wake a files route test asked for (members.ts filesIn), and what the next one answers. */
 const wakes: { account: string; desktop: string; ws: string; names: { owner: string; bot: string } }[] = [];
 let wakeSays: { ok: boolean; state: string; why?: string; note?: WakeRefusal } = { ok: true, state: "running" };
-function actFakes(opts: { on?: boolean; owner?: Record<string, unknown>; ownerEmail?: string; adminGate?: boolean; edits?: boolean; keysGate?: boolean; changesGate?: boolean; filesGate?: boolean } = {}) {
+function actFakes(opts: { on?: boolean; owner?: Record<string, unknown>; ownerEmail?: string; adminGate?: boolean; edits?: boolean; keysGate?: boolean; changesGate?: boolean; filesGate?: boolean; coGate?: boolean } = {}) {
   queued.length = 0;
   dropped.length = 0;
   resetMembers({
@@ -1348,6 +1348,7 @@ function actFakes(opts: { on?: boolean; owner?: Record<string, unknown>; ownerEm
     // `keysGate`: whether it takes a "key" act (KEYS_MIN_VERSION), no unless the test says.
     // `changesGate`: whether it takes a "change" act and Members' switches (CHANGES_MIN_VERSION), no unless the test says.
     // `filesGate`: whether it takes a member's message with files (MEMBER_FILES_MIN_VERSION), no unless the test says.
+    // `coGate`: whether it knows a co-owner (CO_OWNER_MIN_VERSION), no unless the test says.
     adminGate: async (_owner, min) =>
       min === ADMIN_POWERS_MIN_VERSION
         ? (opts.adminGate ?? false)
@@ -1357,6 +1358,8 @@ function actFakes(opts: { on?: boolean; owner?: Record<string, unknown>; ownerEm
             ? (opts.changesGate ?? false)
             : min === MEMBER_FILES_MIN_VERSION
               ? (opts.filesGate ?? false)
+              : min === CO_OWNER_MIN_VERSION
+                ? (opts.coGate ?? false)
               : (opts.edits ?? opts.adminGate ?? false),
     wake: async (account, desktop, ws, names) => (wakes.push({ account, desktop, ws, names }), wakeSays),
   });
@@ -3505,4 +3508,216 @@ test("the slice: appJobs and appRemove at Your Apps Write, to a Bops at CLOUD_AL
   // At Read: removals yes, left overs and the flags no.
   const rob = sharedSlice(blob, "ws_gh", viewer("member", "rob@example.com", true, { appJobs: [...jobs], appRemove: true }));
   assert.deepEqual([rob.appJobs, rob.appRemove, rob.apps!.list.find((a) => a.name === "shop")!.leftOver, rob.apps!.removed?.length], [undefined, undefined, undefined, 3]);
+});
+
+/* ---------------- A co-owner: an Admin the owner made the same as themself ("Same as owner" in Team) ---------------- */
+
+test("a co-owner is an Admin orgo-web says is one, and nobody else; delete, hand over, making one and the plan stay the owner's", () => {
+  assert.equal(isCoOwner("admin", true), true);
+  for (const [role, co] of [["admin", undefined], ["admin", false], ["admin", "true"], ["admin", 1], ["member", true], ["owner", true], [undefined, true]] as const) assert.equal(isCoOwner(role, co), false, `${role} ${co}`);
+  assert.deepEqual([ownerHere("owner"), ownerHere("admin", true), ownerHere("admin"), ownerHere("member", true)], [true, true, false, false]);
+  assert.deepEqual([...OWNER_ALWAYS], ["deleteWorkspace", "transfer", "makeOwner", "billing"]);
+  // None of it is one of Team's switches, so nothing kept for a Member or an Admin ever gives it.
+  for (const p of CO_OWNER_POWERS) assert.equal((POWERS as readonly string[]).includes(p), false, p);
+  assert.deepEqual(powersOf("member", { owner: true, payment: true, messages: true, botAi: true }), []);
+  assert.equal(missingPower(["bots", "owner"], { role: "admin" }), "owner");
+  assert.equal(missingPower(["owner"], { role: "member", coOwner: true, can: { owner: true } }), "owner");
+  assert.equal(missingPower(["bots", "owner"], { role: "admin", coOwner: true }), undefined);
+});
+
+test("orgo-web's word on a co-owner is kept only beside Admin, and only a real yes", async () => {
+  const said = { ...access("admin"), coOwner: true as const };
+  const { fetch } = fakeRoles({
+    "k-co p": said,
+    "k-admin p": access("admin"),
+    "k-text p": { ...access("admin"), coOwner: "true" } as unknown as WsAccess,
+    "k-member p": { ...access("member"), coOwner: true },
+    "k-owner p": { ...access("owner"), coOwner: true },
+  });
+  resetMembers({ fetch });
+  assert.equal((await accessFor("u1", "k-co", "p"))?.coOwner, true);
+  for (const k of ["k-admin", "k-text", "k-member", "k-owner"]) {
+    const a = await accessFor(`u-${k}`, k, "p");
+    assert.ok(a && !("coOwner" in a), k);
+  }
+});
+
+test("an Admin with an Orgo account has what the owner has here; a share link's guest, an Admin orgo-web says nothing of, and a Member with Keys don't", async () => {
+  const { fetch } = fakeRoles({
+    "k-real p": { ...access("admin"), keys: true },
+    "k-guest p": { ...access("admin"), keys: false },
+    "k-unsaid p": access("admin"),
+    "k-text p": { ...access("admin"), keys: "true" } as unknown as WsAccess,
+    "k-member p": { ...access("member"), keys: true },
+  });
+  resetMembers({ fetch });
+  assert.equal((await accessFor("u-real", "k-real", "p"))?.coOwner, true);
+  for (const k of ["k-guest", "k-unsaid", "k-text", "k-member"]) {
+    const a = await accessFor(`u-${k}`, k, "p");
+    assert.ok(a && !("coOwner" in a), k);
+  }
+});
+
+test("cleanAct: a co-owner's acts on an app: a Preview's password by what to do (never one itself), a changeset to put it back to, its variables used now", () => {
+  const ok = (a: Record<string, unknown>) => cleanAct({ key: "k_co_000001", act: a })?.act ?? null;
+  assert.deepEqual(ok({ act: "password", app: "shop", to: "new" }), { act: "password", app: "shop", to: "new" });
+  assert.deepEqual(ok({ act: "password", app: "shop", site: "docs", to: "off", password: "hunter22" }), { act: "password", app: "shop", site: "docs", to: "off" }, "a password sent is dropped");
+  assert.deepEqual(ok({ act: "restore", app: "shop", to: "abc123def" }), { act: "restore", app: "shop", to: "abc123def" });
+  assert.deepEqual(ok({ act: "reapply", app: "shop", site: "docs" }), { act: "reapply", app: "shop", site: "docs" });
+  for (const bad of [
+    { act: "password", app: "shop" },
+    { act: "password", app: "shop", to: "hunter22" },
+    { act: "restore", app: "shop" },
+    { act: "restore", app: "shop", to: "a b; rm" },
+    { act: "restore", app: "shop", to: "abc123def", site: "docs" },
+    { act: "restore", app: "../x", to: "abc123def" },
+  ])
+    assert.equal(ok(bad), null, JSON.stringify(bad));
+});
+
+test("a change that's the owner's and a co-owner's: which AI a bot uses and a chat's messages, of this workspace's bot and chat only, and nothing else of those routes", () => {
+  const scope = { bots: new Set(["max"]), apps: new Set<string>(), chats: new Set(["bot:max"]) };
+  const ai = checkChange({ method: "POST", path: "/api/bots/ai", body: { botId: "max", op: "update", agentId: "bops", model: "gpt-6-astra" } }, scope);
+  assert.ok(!("why" in ai) && ai.powers.join() === "owner" && ai.bot === "max");
+  assert.ok("why" in checkChange({ method: "POST", path: "/api/bots/ai", body: { botId: "zed", op: "update", agentId: "bops", model: null } }, scope), "a bot not here");
+  // The owner's AI plans, accounts and keys: never by a change, whoever asks.
+  for (const more of [{ account: "acc-1" }, { pays: "plan" }, { kind: "claude" }, { newAccount: true }]) assert.ok("why" in checkChange({ method: "POST", path: "/api/bots/ai", body: { botId: "max", op: "update", agentId: "bops", ...more } }, scope), JSON.stringify(more));
+  const del = checkChange({ method: "DELETE", path: "/api/chats/bot%3Amax/messages", body: { ids: ["m1"] } }, scope);
+  assert.ok(!("why" in del) && del.powers.join() === "owner" && del.chat === "bot:max");
+  assert.ok("why" in checkChange({ method: "DELETE", path: "/api/chats/bot%3Azed/messages", body: { all: true } }, scope), "a chat not here");
+  assert.ok("why" in checkChange({ method: "DELETE", path: "/api/chats/bot%3Amax/messages", body: { all: true } }, { bots: scope.bots, apps: scope.apps }), "no chats said: none");
+  assert.ok("why" in checkChange({ method: "DELETE", path: "/api/chats/bot%3Amax/messages", body: { id: "m1" } }, scope), "never by `id`, which the route takes from any chat");
+});
+
+/** The owner's: each as a change, and what a co-owner may never do, whoever sends it. */
+const coChanges = [
+  change({ botId: "max", op: "update", agentId: "bops", model: "gpt-6-astra" }, "POST", "/api/bots/ai"),
+  change({ ids: ["m-1"] }, "DELETE", "/api/chats/bot%3Amax/messages"),
+];
+const coApps = [
+  { act: "password", app: "site", to: "new" },
+  { act: "restore", app: "site", to: "abc123def" },
+  { act: "reapply", app: "site" },
+];
+/** The owner's state with an app "site", and Sam a Member with every one of Team's switches on. */
+const coOwnerState = () => {
+  const s = switchedOwner(Object.fromEntries(POWERS.map((p) => [p, true])) as Record<string, true>, "write");
+  const ws = (s.workspaces as Record<string, unknown>[])[0];
+  return { ...s, workspaces: [{ ...ws, hostedApps: { site: { botId: "max", computerId: "c-max" } }, appsForMembers: { at: 1, apps: { site: { head: null, sites: [], commits: [], deploys: [] } } } }] };
+};
+
+test("over HTTP: what only the owner could do goes for a co-owner, saying so to the owner's Mac; a plain Admin, a Member with every switch and anyone before the owner's Bops knows one get the owner's answer", async () => {
+  const open = { adminGate: true, changesGate: true, coGate: true, owner: coOwnerState(), ownerEmail: "owner@orgo.ai" };
+  actFakes(open);
+  let n = 0;
+  const key = () => `k_coown_${String(++n).padStart(4, "0")}`;
+  // Act Tom's a plain Admin: today's answer to each, and nothing queued.
+  for (const a of coChanges) {
+    const r = await act("act-tom", { key: key(), act: a });
+    assert.deepEqual([r.status, r.json.code, r.json.error], [403, "member_owner_only", "Only the owner can change this."], a.path);
+  }
+  for (const a of coApps) {
+    const r = await act("act-tom", { key: key(), act: a });
+    assert.deepEqual([r.status, r.json.code, r.json.error], [403, "member_owner_only", OWNER_HERE_LINE], a.act);
+  }
+  // Sam: a Member with every switch, and one orgo-web said coOwner of by mistake (only ever an Admin's).
+  roles["act-sam proj-act"] = { ...(roles["act-sam proj-act"] as WsAccess), coOwner: true };
+  for (const a of [...coChanges, ...coApps]) assert.equal((await act("act-sam", { key: key(), act: a })).status, 403, JSON.stringify(a));
+  assert.equal(queued.length, 0);
+  // Tom made the same as owner: each goes, carrying it for the owner's Mac.
+  actFakes(open);
+  roles["act-tom proj-act"] = { ...(roles["act-tom proj-act"] as WsAccess), coOwner: true };
+  for (const a of [...coChanges, ...coApps]) {
+    const r = await act("act-tom", { key: key(), act: a });
+    assert.equal(r.status, 202, `${JSON.stringify(a)}: ${JSON.stringify(r.json)}`);
+  }
+  assert.deepEqual(queued.map((q) => [q.payload.act.act, q.payload.role, q.payload.coOwner]), [...coChanges, ...coApps].map((a) => [a.act, "admin", true]));
+  // What they did before as an Admin goes as before, saying it too.
+  assert.equal((await act("act-tom", { key: key(), act: change({ botId: "max", effort: "high" }, "PATCH", "/api/bots") })).status, 202);
+  // Never: deleting the workspace, giving it away, or having a bot's thread run on the owner's Mac.
+  for (const a of [change({ id: THIS_WS }, "DELETE"), change({ id: THIS_WS, ownerId: "act-tom" }), change({ id: THIS_WS, coOwners: ["act-sam"] }), change({ memberId: "act-sam", coOwner: true }, "PATCH", "/api/members")]) {
+    const r = await act("act-tom", { key: key(), act: a });
+    assert.deepEqual([r.status, r.json.code], [403, "member_owner_only"], JSON.stringify(a));
+  }
+  assert.equal((await act("act-tom", { key: key(), act: { act: "where", sessionId: "t-max", to: "mac" } })).status, 403);
+  // The owner's Bops before CO_OWNER_MIN_VERSION, in a workspace still on their Mac: it says to update, nothing queued.
+  actFakes({ ...open, coGate: false });
+  roles["act-tom proj-act"] = { ...(roles["act-tom proj-act"] as WsAccess), coOwner: true };
+  for (const a of [...coChanges, ...coApps]) {
+    const r = await act("act-tom", { key: key(), act: a });
+    assert.deepEqual([r.status, r.json.code], [409, "owner_bops_old"], JSON.stringify(a));
+  }
+  assert.equal(queued.length, 0);
+});
+
+test("the slice says a co-owner is one once it goes through, with which AI each bot uses (never its account); a plain Admin reads as before", () => {
+  const owner = { ...actOwner, bots: (actOwner.bots as Record<string, unknown>[]).map((b) => (b.id === "max" ? { ...b, ai: { default: "bops", agents: [{ id: "bops", kind: "bops", pays: "credit", model: "gpt-6-astra" }, { id: "c1", kind: "claude", pays: "plan", account: "owner-claude", model: "opus" }] } } : b)) };
+  const as = (more: Partial<SliceViewer>) => sharedSlice(owner, "ws_act", { role: "admin", id: "act-tom", email: "tom@orgo.ai", changes: true, adminActs: true, ...more });
+  const aiOf = (s: ReturnType<typeof as>) => (s.bots.find((b) => b.id === "max") as Record<string, unknown>).ai;
+  const plain = as({});
+  assert.deepEqual([plain.coOwner, aiOf(plain)], [undefined, undefined]);
+  const waiting = as({ coOwner: true });
+  assert.deepEqual([waiting.coOwner, aiOf(waiting)], [undefined, undefined], "not until what they may do goes through");
+  assert.deepEqual(waiting, plain);
+  const co = as({ coOwner: true, coOwnerActs: true });
+  assert.equal(co.coOwner, true);
+  assert.deepEqual(aiOf(co), { default: "bops", agents: [{ id: "bops", kind: "bops", pays: "credit", model: "gpt-6-astra" }, { id: "c1", kind: "claude", pays: "plan", model: "opus" }] });
+  assert.equal(JSON.stringify(co).includes("owner-claude"), false, "never the owner's account");
+  const member = sharedSlice(owner, "ws_act", { role: "member", id: "act-sam", email: "sam@example.com", joinedAt: 1_700_000_000_000, changes: true, coOwner: true, coOwnerActs: true });
+  assert.deepEqual([member.coOwner, aiOf(member)], [undefined, undefined]);
+});
+
+test("everything through the cloud: a co-owner's change of model and deleted messages are done by Bops Cloud, in their own workspace only, with the owner's Mac off; a plain Admin's are refused", async () => {
+  allFakes();
+  macIsOn = false;
+  const summary = { text: "They planned the trip.", since: 1, through: 3 };
+  const one = await allCloudOwner({ edit: (b) => ((b.chats as Json[])[0].summary = summary) });
+  const two = await allCloudOwner();
+  // Tom: the same as owner in the first one, a plain Admin in the second.
+  roles[`all-tom ${one.project}`] = { ...(roles[`all-tom ${one.project}`] as WsAccess), coOwner: true };
+  for (const { owner } of [one, two])
+    for (const [id, at, chat, role, secret] of [["m1", 1, "bot:max", "user", true], ["m2", 2, "bot:max", "bot", false], ["m3", 3, "bot:max", "user", false], ["m4", 4, "bot:ivy", "user", false], ["m5", 5, "bot:boppy", "user", false]] as const)
+      await query("INSERT INTO bops.chat_messages (user_id, id, chat_id, at, json) VALUES ($1, $2, $3, $4, $5::jsonb)", [owner, `${id}-${owner}`, chat, at, JSON.stringify({ id: `${id}-${owner}`, chatId: chat, role, text: id, at, ...(secret ? { secret: true } : {}) })]);
+  const left = async (owner: string) => (await query<{ id: string }>("SELECT id FROM bops.chat_messages WHERE user_id = $1 AND json IS NOT NULL AND id LIKE 'm_-%' ORDER BY at", [owner])).rows.map((r) => r.id.slice(0, 2));
+  const model = change({ botId: "max", op: "update", agentId: "bops", model: "gpt-6-astra" }, "POST", "/api/bots/ai");
+  const drop = (owner: string, body: Record<string, unknown> = { ids: [`m1-${owner}`] }, chat = "bot%3Amax") => change(body, "DELETE", `/api/chats/${chat}/messages`);
+
+  assert.deepEqual([(await actAll("all-tom", one.project, "key-co-ai-01", model)).json], [CLOUD]);
+  const max = async (owner: string) => ((await stateOf(owner)).state.bots as Json[]).find((b) => b.id === "max");
+  assert.deepEqual((await max(one.owner)).ai, { agents: [{ id: "bops", kind: "bops", pays: "credit", model: "gpt-6-astra" }], default: "bops" });
+  assert.equal((await noteIn(one.owner, "msg_change_all-tom_key-co-ai-01"))?.text, "tom changed which AI Max uses");
+  // Bops agent picking again leaves nothing kept; a model it can't use, and any other agent (the owner's accounts), are refused.
+  assert.equal((await actAll("all-tom", one.project, "key-co-ai-02", { ...model, body: { ...model.body, model: null } })).status, 202);
+  assert.equal((await max(one.owner)).ai, undefined);
+  assert.equal((await actAll("all-tom", one.project, "key-co-ai-03", { ...model, body: { ...model.body, model: "gpt-2" } })).status, 400);
+  assert.equal((await actAll("all-tom", one.project, "key-co-ai-04", { ...model, body: { ...model.body, agentId: "claude" } })).status, 409);
+
+  // One message: gone from that chat, the answer after one kept between us kept the same, the chat's summary to write again.
+  const gone = await actAll("all-tom", one.project, "key-co-del-1", drop(one.owner));
+  assert.deepEqual([gone.status, gone.json], [202, CLOUD]);
+  assert.deepEqual(await left(one.owner), ["m2", "m3", "m4", "m5"]);
+  assert.equal((await noteIn(one.owner, `m2-${one.owner}`))?.secret, true);
+  const chat = ((await stateOf(one.owner)).state.chats as Json[]).find((c) => c.id === "bot:max");
+  assert.deepEqual([chat.summary.text, chat.summary.rebuild], ["", true]);
+  const said = await noteIn(one.owner, "msg_change_all-tom_key-co-del-1");
+  assert.deepEqual([said?.chatId, said?.text], ["bot:max", "tom deleted a message here"]);
+  // A message of another chat named with this one stays; a chat of the owner's other workspace isn't theirs.
+  assert.equal((await actAll("all-tom", one.project, "key-co-del-2", drop(one.owner, { ids: [`m4-${one.owner}`] }))).status, 202);
+  assert.equal((await actAll("all-tom", one.project, "key-co-del-3", drop(one.owner, { all: true }, "bot%3Aboppy"))).status, 403);
+  assert.deepEqual(await left(one.owner), ["m2", "m3", "m4", "m5"]);
+  // The same key again deletes nothing more; every message of the chat goes with `all`.
+  assert.equal((await actAll("all-tom", one.project, "key-co-del-4", drop(one.owner, { all: true }))).status, 202);
+  assert.deepEqual(await left(one.owner), ["m4", "m5"]);
+
+  // The second workspace, where Tom is a plain Admin: today's answer, nothing changed.
+  for (const [i, a] of [model, drop(two.owner), drop(two.owner, { all: true })].entries()) {
+    const r = await actAll("all-tom", two.project, `key-co-two-${i}`, a);
+    assert.deepEqual([r.status, r.json.code, r.json.error], [403, "member_owner_only", "Only the owner can change this."]);
+  }
+  assert.deepEqual([await left(two.owner), (await max(two.owner)).ai], [["m1", "m2", "m3", "m4", "m5"], undefined]);
+  // Made a plain Admin again: refused from then on.
+  roles[`all-tom ${one.project}`] = { ...(roles[`all-tom ${one.project}`] as WsAccess), coOwner: undefined } as WsAccess;
+  allFakes();
+  assert.equal((await actAll("all-tom", one.project, "key-co-ai-05", model)).status, 403);
+  assert.deepEqual(macQueue, [], "nothing waits for the owner's Mac");
 });

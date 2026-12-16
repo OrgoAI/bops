@@ -12,6 +12,7 @@ import {
   APP_CLAIM_BUSY,
   APP_LEASE_MS,
   CLOUD_ALL_MIN_VERSION,
+  CO_OWNER_MIN_VERSION,
   CLOUD_SELF_MIN_VERSION,
   COMPUTER_NOT_READY,
   DELETE_CODE_MS,
@@ -2449,7 +2450,7 @@ test("a runner's build and what it signs in with are kept as it connects; past t
   signedReleases();
   try {
     // The newest signed is SELF: one that says it runs a newer one has nothing new kept.
-    box = await stream("/v1/runner/live", vm(s.owner, s.desktop), "hello", { "x-bops-version": "0.0.56", "x-bops-build": "Build56" });
+    box = await stream("/v1/runner/live", vm(s.owner, s.desktop), "hello", { "x-bops-version": "0.0.57", "x-bops-build": "Build57" });
     await pause(300);
     box.close();
     assert.deepEqual(await seen(), { version: "0.0.60", build_id: "Build60", auth: "identity" });
@@ -2528,10 +2529,10 @@ test("a record there already, on a computer only its owner uses: an older runnin
     assert.deepEqual(r, { key: D, ...base, version: SELF, buildId: "Build55", auth: "identity", at: r.at });
     assert.ok((r.at as number) > base.at);
     // Being upgraded to a newer one still: caught up, the upgrade kept.
-    await put({ ...base, upgrading: { version: "0.0.56", buildId: "Build56", by: "mac-o", at: at() } });
+    await put({ ...base, upgrading: { version: "0.0.57", buildId: "Build57", by: "mac-o", at: at() } });
     assert.equal(await recordRunner(s.owner, s.desktop, said), true);
     r = (await recordOf(s.owner, s.desktop))!;
-    assert.deepEqual([r.version, r.buildId, (r.upgrading as { version: string }).version, r.by], [SELF, "Build55", "0.0.56", "mac-o"]);
+    assert.deepEqual([r.version, r.buildId, (r.upgrading as { version: string }).version, r.by], [SELF, "Build55", "0.0.57", "mac-o"]);
     // The same version, another build: the Mac's own stays (its installPlan keeps it); Bops Cloud's is caught up.
     await put({ ...base, version: SELF, buildId: "Other" });
     assert.equal(await recordRunner(s.owner, s.desktop, said), false);
@@ -2543,9 +2544,9 @@ test("a record there already, on a computer only its owner uses: an older runnin
     const v = await stateVersion(s.owner);
     assert.equal(await recordRunner(s.owner, s.desktop, said), false);
     assert.equal(await stateVersion(s.owner), v);
-    await put({ ...base, version: "0.0.56", buildId: "Build56" });
+    await put({ ...base, version: "0.0.57", buildId: "Build57" });
     assert.equal(await recordRunner(s.owner, s.desktop, said), false);
-    assert.equal((await recordOf(s.owner, s.desktop))!.version, "0.0.56");
+    assert.equal((await recordOf(s.owner, s.desktop))!.version, "0.0.57");
     // Failed before this connect for a reason a runner connecting outlives (its computer didn't answer, it stopped there,
     // its files didn't get there...): running again, by cloud, its key kept.
     assert.ok(RUNNER_FAILED_PASSING.has("it didn't answer on its computer") && RUNNER_FAILED_PASSING.has("it stopped on its computer"));
@@ -2775,4 +2776,122 @@ test("a computer orgo-web says is running whose runner never connects: setting u
     await stateChanges(o.owner, (st) => void (st.runners = { [o.desktop.toUpperCase()]: { status: "failed", version: SELF, buildId: "Build55", by: "mac-o", at: Date.now(), error: RUNNER_FULL_ACCESS } }));
     assert.deepEqual(await ended(o, "key-self-old01"), { note: "noRunner", words: "Max's computer is on, but it can't answer chats yet. Tara needs to open the updated Bops once to set it up." });
   }, "0.0.54");
+});
+
+/* ---------------- A co-owner's acts on an app (protocol.ts CoOwnerAppAct) ---------------- */
+
+/** What a co-owner alone asks of an app's computer. */
+const CO_ACTS = [
+  { act: "password", app: "site", to: "off" },
+  { act: "restore", app: "site", to: "abc123def" },
+  { act: "reapply", app: "site", site: "docs" },
+] as const;
+/** The Admin of `s` made the same as owner there, or a plain Admin again, as orgo-web says it next. */
+const coOwner = (s: { admin: string; project: string }, on: boolean) => {
+  const { coOwner: _was, ...rest } = roles[`${s.admin} ${s.project}`] as Record<string, unknown>;
+  void _was;
+  roles[`${s.admin} ${s.project}`] = { ...rest, ...(on ? { coOwner: true } : {}) };
+  resetMembers();
+};
+
+test("a co-owner's Preview password, whole app put back and variables used now are done by the app's own computer with the owner's Mac shut; a plain Admin's, a Member's and one in another workspace are refused", async (t) => {
+  const s = await setupCloudApps({ runner: CO_OWNER_MIN_VERSION });
+  const other = await setupCloudApps({ runner: CO_OWNER_MIN_VERSION });
+  // The same person in both: the same as owner in the first, a plain Admin in the second.
+  roles[`${s.admin} ${other.project}`] = { ...(roles[`${other.admin} ${other.project}`] as Record<string, unknown>) };
+  const ask = (who: string, project: string, key: string, a: Record<string, unknown>) => actFrom(who, project, key, a, CO_OWNER_MIN_VERSION);
+  const no = { error: "Only the owner, or an Admin with an Orgo account, can do this.", code: "member_owner_only" };
+  for (const [i, a] of CO_ACTS.entries()) {
+    const r = await ask(s.admin, s.project, `key-co-no-0${i}`, a);
+    assert.deepEqual([r.status, await r.json()], [403, no], `a plain Admin: ${a.act}`);
+    assert.equal((await ask(s.sam, s.project, `key-co-no-1${i}`, a)).status, 403, `a Member: ${a.act}`);
+  }
+  const plain = await readFrom(s.admin, s.project, CO_OWNER_MIN_VERSION);
+  assert.deepEqual([plain.state.coOwner, plain.state.appJobs], [undefined, ["deploy", "rollback", "settings", "domain", "remove", "removeSite", "removeLeftOver"]], "an Admin's window as before");
+  coOwner(s, true);
+  const seen = await readFrom(s.admin, s.project, CO_OWNER_MIN_VERSION);
+  assert.equal(seen.state.coOwner, true);
+  assert.deepEqual(seen.state.appJobs?.slice(-3), ["password", "restore", "reapply"]);
+  for (const [i, a] of CO_ACTS.entries()) assert.equal((await ask(s.admin, other.project, `key-co-no-2${i}`, a)).status, 403, `nothing in another workspace: ${a.act}`);
+  assert.deepEqual([(await turnsOf(s.owner)).length, (await turnsOf(other.owner)).length, await pendingFor(s.owner), await pendingFor(other.owner)], [0, 0, [], []]);
+
+  const box = await stream("/v1/runner/live", vm(s.owner, s.desktop), "hello", { "x-bops-version": CO_OWNER_MIN_VERSION });
+  t.after(() => box.close());
+  const run = async (key: string, a: Record<string, unknown>, said: string) => {
+    const r = await ask(s.admin, s.project, key, a);
+    assert.equal(r.status, 202, await r.clone().text());
+    const { turn } = (await r.json()) as { turn: string };
+    const row = (await query<{ member: { job?: unknown; coOwner?: boolean } }>("SELECT member FROM bops.chat_turns WHERE user_id = $1 AND id = $2", [s.owner, turn])).rows[0];
+    assert.deepEqual([row.member.job, row.member.coOwner], [a, true]);
+    const c = await runnerOn(s.owner, s.desktop, CO_OWNER_MIN_VERSION, `/v1/runner/turns/${turn}/claim`, {});
+    assert.equal(c.status, 200, await c.clone().text());
+    const d = await runnerOn(s.owner, s.desktop, CO_OWNER_MIN_VERSION, `/v1/runner/turns/${turn}/done`, { state: "done", job: { ok: true, said } });
+    assert.equal(d.status, 200, await d.clone().text());
+    const kept = (await appActs(s.owner)).find((x) => x.key === key)!;
+    assert.deepEqual([kept.act, kept.ok, kept.going, kept.said], [a.act, true, undefined, said]);
+  };
+  // Turned off: kept on the app's record, which no runner writes, so no later deploy puts one back. A new one: on again.
+  await run("key-co-pw-01", { act: "password", app: "site", to: "off" }, "Turned off site's Preview password.");
+  assert.equal((await acmeAll(s.owner)).hostedApps?.site.passwordOff, true);
+  await run("key-co-pw-02", { act: "password", app: "site", site: "docs", to: "off" }, "Turned off docs's Preview password.");
+  assert.deepEqual((await acmeAll(s.owner)).hostedApps?.site.sites, [{ name: "docs", projectId: "proj-2", passwordOff: true }]);
+  await run("key-co-pw-03", { act: "password", app: "site", to: "new" }, "Made site's Preview password new.");
+  assert.equal((await acmeAll(s.owner)).hostedApps?.site.passwordOff, undefined);
+  await run("key-co-back-1", { act: "restore", app: "site", to: "abc123def" }, "Put site back.");
+  await run("key-co-vars-1", { act: "reapply", app: "site" }, "Used site's variables.");
+  assert.deepEqual(await pendingFor(s.owner), [], "nothing waits for the owner's Mac");
+  // Their window shows them; one from before a co-owner leaves them out.
+  assert.deepEqual((await readFrom(s.admin, s.project, CO_OWNER_MIN_VERSION)).state.apps!.list[0].acts?.map((x) => x.act), (await appActs(s.owner)).map((x) => x.act));
+  assert.deepEqual((await readFrom(s.admin, s.project)).state.apps!.list[0].acts, []);
+  // No password's words in any of it.
+  const rows = JSON.stringify((await query("SELECT member, note FROM bops.chat_turns WHERE user_id = $1", [s.owner])).rows);
+  assert.equal(/Abc2345|Def2345/.test(rows), false);
+});
+
+test("a co-owner's job is done only while they're one, and only by a runner that knows it", async (t) => {
+  const s = await setupCloudApps({ runner: CO_OWNER_MIN_VERSION });
+  const box = await stream("/v1/runner/live", vm(s.owner, s.desktop), "hello", { "x-bops-version": CO_OWNER_MIN_VERSION });
+  t.after(() => box.close());
+  coOwner(s, true);
+  const r = await actFrom(s.admin, s.project, "key-co-old-1", { act: "restore", app: "site", to: "abc123def" }, CO_OWNER_MIN_VERSION);
+  assert.equal(r.status, 202, await r.clone().text());
+  const { turn } = (await r.json()) as { turn: string };
+  const old = await runnerOn(s.owner, s.desktop, CLOUD_ALL_MIN_VERSION, `/v1/runner/turns/${turn}/claim`, {});
+  assert.equal(old.status, 410, await old.clone().text());
+  // A computer whose runner is older: said at once, nothing owed, nothing left to the owner's Mac.
+  const b = await setupCloudApps({ runner: CLOUD_ALL_MIN_VERSION });
+  coOwner(b, true);
+  const low = await actFrom(b.admin, b.project, "key-co-old-2", { act: "reapply", app: "site" }, CO_OWNER_MIN_VERSION);
+  assert.equal(low.status, 409, await low.clone().text());
+  assert.deepEqual([(await turnsOf(b.owner)).length, await pendingFor(b.owner)], [0, []]);
+  // Its deploys go on that runner as before.
+  assert.equal((await actFrom(b.admin, b.project, "key-co-old-3", { act: "deploy", app: "site" }, CO_OWNER_MIN_VERSION)).status, 202);
+});
+
+test("an Admin with an Orgo account does what a co-owner does to an app, nobody naming them one; a share link's guest made an Admin is refused", async () => {
+  const s = await setupCloudApps({ runner: CO_OWNER_MIN_VERSION });
+  const box = await stream("/v1/runner/live", vm(s.owner, s.desktop), "hello", { "x-bops-version": CO_OWNER_MIN_VERSION });
+  try {
+    for (const [keys, status] of [[false, 403], [true, 202]] as const) {
+      roles[`${s.admin} ${s.project}`] = { ...(roles[`${s.admin} ${s.project}`] as Record<string, unknown>), keys };
+      resetMembers();
+      const r = await actFrom(s.admin, s.project, `key-co-adm-${status}`, { act: "password", app: "site", to: "off" }, CO_OWNER_MIN_VERSION);
+      assert.equal(r.status, status, await r.clone().text());
+      assert.equal((await turnsOf(s.owner)).length, keys ? 1 : 0);
+    }
+  } finally {
+    box.close();
+  }
+});
+
+test("in a workspace still on the owner's Mac, a co-owner's act on an app waits for that Mac once it knows one, and says to update before that", async () => {
+  const s = await setupCloudApps({ cloud: false, mac: CLOUD_ALL_MIN_VERSION });
+  coOwner(s, true);
+  const early = await actFrom(s.admin, s.project, "key-co-mac-1", { act: "reapply", app: "site" }, CO_OWNER_MIN_VERSION);
+  assert.deepEqual([early.status, ((await early.json()) as { code: string }).code], [409, "owner_bops_old"]);
+  await macSaid(s.owner, CO_OWNER_MIN_VERSION);
+  resetMembers();
+  for (const [i, a] of CO_ACTS.entries()) assert.equal((await actFrom(s.admin, s.project, `key-co-mac-1${i}`, a, CO_OWNER_MIN_VERSION)).status, 202, a.act);
+  assert.deepEqual((await pendingFor(s.owner)).map((p) => [p.act.act, p.role, p.coOwner]), CO_ACTS.map((a) => [a.act, "admin", true]));
+  assert.equal((await turnsOf(s.owner)).length, 0);
 });
